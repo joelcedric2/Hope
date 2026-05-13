@@ -9,6 +9,7 @@ and scrapes the reply text so the daemon can hand it to TTS.
 from hope.voice.brain_session import (
     BrainSession,
     has_ready_prompt,
+    looks_like_dead_pane,
     strip_ansi,
     strip_formatting_for_tts,
 )
@@ -16,6 +17,7 @@ from hope.voice.brain_session import (
 __all__ = [
     "BrainSession",
     "has_ready_prompt",
+    "looks_like_dead_pane",
     "strip_ansi",
     "strip_formatting_for_tts",
 ]

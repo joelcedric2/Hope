@@ -394,6 +394,22 @@ class TmuxOrchestrator:
         # Wire the pane's stdout into the FIFO so the engine can read it.
         self._attach_pipe_pane(tmux_target, str(fifo_path))
 
+        # If we re-used a pre-existing tmux session, the branch above
+        # skipped the claude launch — fine when the prior daemon left a
+        # live brain behind, broken when it left a dead one (Claude
+        # /quit, OAuth re-auth, crash). Without this check the first
+        # voice turn after a daemon restart would land at zsh and burn
+        # an 8-minute timeout before the per-turn ensure_brain_alive
+        # rescues the pane. Doing it here keeps the recovery on the
+        # startup path, where the user is already waiting.
+        if has_session.returncode == 0:
+            try:
+                self.ensure_brain_alive(pane_id)
+            except Exception:
+                logger.exception(
+                    "start: ensure_brain_alive on reused pane failed",
+                )
+
         # Bus socket
         self._start_bus_listener()
         self._started = True
@@ -1153,6 +1169,111 @@ class TmuxOrchestrator:
                 continue
             time.sleep(0.3)
         return any_dismissed
+
+    # Foreground commands that mean "Claude exited, pane is at a shell".
+    # Anything else (``claude``, ``node`` for an MCP subprocess, etc.) is
+    # treated as alive — that's both simpler and correct, since a live
+    # Claude turn often shows ``node``/``python`` while a tool call runs.
+    _DEAD_PANE_FOREGROUND_COMMANDS = frozenset(
+        {"zsh", "bash", "sh", "dash", "fish", "ksh", "csh", "tcsh"}
+    )
+
+    def is_brain_pane_alive(self, pane_id: str) -> bool:
+        """True iff the named pane's foreground process is NOT a shell.
+
+        Asks tmux directly for ``#{pane_current_command}`` — the kernel-
+        level foreground process group, which tmux tracks reliably. This
+        replaces an earlier text-scraping heuristic that could be fooled
+        by stale ``❯`` glyphs left in the scrollback after Claude exited.
+        """
+        entry = self._registry.get(pane_id)
+        if entry is None:
+            return False
+        try:
+            result = self._tmux(
+                [
+                    "tmux",
+                    "display-message",
+                    "-t",
+                    entry.tmux_target,
+                    "-p",
+                    "#{pane_current_command}",
+                ],
+                check=False,
+            )
+        except Exception:
+            logger.debug(
+                "is_brain_pane_alive: tmux query failed for %s", pane_id,
+                exc_info=True,
+            )
+            return False
+        cmd = (result.stdout or "").strip().lower()
+        if not cmd:
+            return False
+        return cmd not in self._DEAD_PANE_FOREGROUND_COMMANDS
+
+    def ensure_brain_alive(self, pane_id: str) -> bool:
+        """Re-launch Claude in *pane_id* if it has dropped to a shell prompt.
+
+        The classic "stuck thinking" failure mode is the Claude CLI
+        exiting mid-session (manual ``/quit``, OAuth re-auth, crash).
+        The pane stays registered in the orchestrator but the brain is
+        dead, so the daemon's send-keys land at zsh and the polling
+        loop waits 8 minutes for a ``❯`` that will never appear. This
+        method detects that state and relaunches Claude in place using
+        the same command + identity prompt as :meth:`start`.
+
+        Returns ``True`` if the pane is alive after the call (either it
+        already was, or the relaunch settled to a ready prompt). Best
+        effort — never raises.
+        """
+        entry = self._registry.get(pane_id)
+        if entry is None:
+            return False
+        if self.is_brain_pane_alive(pane_id):
+            return True
+        logger.warning(
+            "brain pane %s dropped to shell — relaunching claude", pane_id,
+        )
+        target = entry.tmux_target
+        # Clear whatever the user (or our previous failed send-keys)
+        # typed at the zsh prompt — Ctrl+U scrubs the current line so
+        # the launch command isn't appended to a stale fragment.
+        try:
+            self._tmux(
+                ["tmux", "send-keys", "-t", target, "C-u"], check=False,
+            )
+            time.sleep(0.05)
+        except Exception:
+            logger.debug("ensure_brain_alive: line-clear failed", exc_info=True)
+
+        identity_path = self._panes_dir / f"{pane_id}.identity.md"
+        if identity_path.exists():
+            launch = " ".join(self._claude_command) + (
+                f" --append-system-prompt @{identity_path}"
+            )
+        else:
+            launch = " ".join(self._claude_command)
+        try:
+            self._send_keys(target, launch)
+        except Exception:
+            logger.exception("ensure_brain_alive: send launch failed")
+            return False
+        # Auto-dismiss any startup screens (bypass-permissions warning,
+        # release-notes splash, trust-folder prompt). Then wait for the
+        # CLI to settle at its prompt before declaring alive.
+        try:
+            self._accept_bypass_warning(target, max_wait_sec=8.0)
+        except Exception:
+            logger.debug(
+                "ensure_brain_alive: bypass-warning dismissal failed",
+                exc_info=True,
+            )
+        try:
+            return self._wait_for_prompt_settle(target, timeout_sec=20.0)
+        except Exception:
+            logger.exception("ensure_brain_alive: prompt-settle wait failed")
+            return False
 
     def capture_pane(self, pane_id: str, lines: int = 200) -> str:
         """Return the last *lines* of scrollback from the pane as plain text.

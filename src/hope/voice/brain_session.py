@@ -43,6 +43,14 @@ _RE_TRIPLE_NEWLINE = re.compile(r"\n{3,}")
 
 _RE_SEPARATOR = re.compile(r"^[─━\-=]{5,}$")
 
+# Shell prompt at end-of-line: "joelc@host Hope %", "user@box:~$", "root#".
+# Used by ``looks_like_dead_pane`` to detect that Claude CLI exited and the
+# pane dropped back to zsh/bash. We require both (a) the trailing sigil and
+# (b) a prompt-y anchor on the same line (``@``/``~``/``/``) so we don't
+# misread prose like "$3.2 billion" as a shell prompt.
+_RE_SHELL_SIGIL_TAIL = re.compile(r"[%$#]\s*$")
+_RE_SHELL_PROMPT_ANCHOR = re.compile(r"[@~/]")
+
 # Claude Code completion markers: "✻ Crunched for 3s",
 # "✻ Worked for 6m 6s", "✻ Cooked for 4s", "✻ Baked for 2s",
 # "✻ Churned for 12s", etc. These appear AFTER the brain finishes
@@ -56,6 +64,53 @@ _RE_COMPLETION_MARKER = re.compile(
 _RE_SESSION_RATING_OPTS = re.compile(
     r"^\s*\d\s*:\s*(?:Bad|Fine|Good|Dismiss)(?:\s+\d\s*:\s*(?:Bad|Fine|Good|Dismiss))+\s*$"
 )
+
+# Live status-spinner line emitted while a turn is in flight, e.g.
+#   "✳ Skedaddling… (4s · ↑ 125 tokens · thought for 1s)"
+#   "✳ Ruminating… (3s · ↑ 129 tokens · thinking with xhigh effort)"
+#   "· Marinating… (9s · ↓ 163 tokens · thought for 5s)"   ← wrap-continuation
+# Anchoring on the leading glyph is fragile because Claude Code rotates
+# through several dingbat-asterisks AND because line-wrap in narrow panes
+# can drop the leading glyph onto the prior visual line, leaving the body
+# starting with a bare "·". The unmistakable signal is the parenthetical
+# stats readout itself — "(<int>s\s*[·•]\s*… tokens …)" — which appears
+# on EVERY in-flight status line and NEVER in real assistant prose.
+# We split it into two patterns so callers can pick the right strictness:
+#   * _RE_TOKEN_READOUT — substring match, used to FILTER lines from
+#     ``_extract_response`` (kills the whole line wherever this signature
+#     shows up).
+#   * _RE_STATUS_SPINNER — whole-line match against the typical shape,
+#     used for tighter cases like "stop has_ready_prompt from firing".
+# The unambiguous signature is "<digits> tokens" — Claude Code's status
+# readout always reports the count this way, and no plausible assistant
+# prose says "163 tokens" without the user explicitly asking about
+# tokenization. We require digits + the literal word so a user prompt
+# like "how many tokens did that cost" doesn't trip the filter on its
+# own (Hope's reply still might, but that's a niche tradeoff worth the
+# robustness against the common leak).
+_RE_TOKEN_READOUT = re.compile(r"\d+\s*tokens?\b", re.IGNORECASE)
+
+# Wrap continuation of the stats parenthetical — when the readout wraps,
+# the closing chunk lands on its own line ("thinking with xhigh effort)"
+# / "with high effort)"). Strip it so a wrap doesn't leave dangling
+# chrome in TTS even when the digit-bearing line was already filtered.
+_RE_READOUT_WRAP_TAIL = re.compile(
+    r"^\s*(?:thinking|reasoning)\b[^)]*\)\s*$",
+    re.IGNORECASE,
+)
+
+# Whole-line status spinner shape — kept for callers that want a tighter
+# match than the substring filter (currently unused but documented as the
+# structural variant for future use).
+_RE_STATUS_SPINNER = re.compile(
+    r".*\(.*?\d+\s*tokens?\b.*?\)"
+)
+
+# Claude Code 2.x footer hint that mentions "and PRs" — sometimes wraps
+# onto its own line in the capture and would otherwise be spoken as if
+# it were prose. The full hint is "↑ for history and PRs"; we match the
+# trailing fragment because the leading arrow often lands on the prior line.
+_RE_HISTORY_PR_HINT = re.compile(r"^(and PRs|for history( and PRs)?)\s*$")
 
 
 def strip_ansi(text: str) -> str:
@@ -92,14 +147,18 @@ def strip_formatting_for_tts(text: str) -> str:
 
 # Spinner glyphs Claude Code 2.x cycles through while a turn is in flight.
 # All variants observed in the wild — claude rotates these for the
-# "thinking" indicator ("✽ Crunching…", "✻ Cooking…", "✢ Transfiguring…").
+# "thinking" indicator ("✽ Crunching…", "✻ Cooking…", "✳ Skedaddling…",
+# "✳ Ruminating…", "✢ Transfiguring…").
 # Note ✻ overloads — present participle ("✻ Cooking…") is the spinner;
 # past tense ("✻ Cooked for 3s") is a completion marker that lacks U+2026.
 # That is why _is_thinking_line REQUIRES BOTH the glyph AND U+2026.
-_SPINNER_GLYPHS = (
-    "✽", "✶", "✸", "✹", "✺", "✻", "✢", "✣", "✤", "✥",
-    "✦", "✩", "✪", "✫", "✬", "✭", "✮", "✯", "✰",
-)
+#
+# The frozenset is derived from the same Unicode range the completion-
+# marker regex uses (U+2722–U+273F, the dingbat asterisks block), so the
+# two stay in sync. Previously this list was hand-curated and missed
+# U+2733 (✳), which made Hope speak Claude's live status text aloud —
+# "Skedaddling… 4s · ↑ 125 tokens · thought for 1s" — every turn.
+_SPINNER_GLYPHS = frozenset(chr(cp) for cp in range(0x2722, 0x2740))
 # The persistent status bar at the bottom of the pane carries the
 # model label ("Opus 4.7 …") that uses U+2026 even when the brain is
 # idle. Strip the trailing N lines before scanning for live spinners.
@@ -115,22 +174,45 @@ def _is_thinking_line(line: str) -> bool:
     Past-tense markers like "✻ Crunched for 3s" have a glyph but
     no U+2026 — they are completion markers, not spinners.
     """
-    stripped = line.rstrip()
-    if stripped.endswith("\u2026"):
+    stripped = line.strip()
+    if not stripped:
+        return False
+    # Parenthetical readout signature ("(9s \u00b7 \u2193 163 tokens \u00b7 ...)") \u2014
+    # glyph-independent, so it catches wrap-continuation lines that
+    # start with a bare middle-dot after the spinner glyph wrapped onto
+    # the previous visual line. This is the dominant in-flight signal in
+    # Claude Code 2.x and survives glyph rotations and pane-width changes.
+    if _RE_TOKEN_READOUT.search(stripped):
         return True
-    # Spinner lines look like "<glyph> <CapVerb><lower>…<rest>" — the
-    # ellipsis lives mid-line when claude appends progress/tool info
-    # after the verb. Detect by: any U+2026 + a leading non-ASCII
-    # glyph + present-participle verb (ends with "ing").
-    if "\u2026" not in stripped:
+    # Classic spinner shape: dingbat-asterisk glyph + U+2026.
+    if stripped[0] not in _SPINNER_GLYPHS:
         return False
-    parts = stripped.split(None, 2)
-    if len(parts) < 2:
+    return "\u2026" in stripped
+
+
+def looks_like_dead_pane(output: str) -> bool:
+    """True iff the pane shows a shell prompt with NO Claude CLI visible.
+
+    Detects the failure mode where the brain pane's Claude CLI session
+    has exited (manual /quit, OAuth re-auth required, crash) and the pane
+    has dropped back to the user's zsh/bash prompt. Without this check
+    the daemon polls for ❯ for the full 8-minute timeout while the user
+    sits looking at a stuck "Thinking…" orb — the dead-pane signal lets
+    us bail in seconds and trigger a re-launch instead.
+
+    Signal: no ``❯`` anywhere in the last 30 non-empty lines AND the
+    final line ends with a shell prompt sigil (``%``/``$``/``#``).
+    """
+    lines = [ln for ln in output.split("\n") if ln.strip()]
+    if not lines:
         return False
-    glyph, verb = parts[0], parts[1]
-    if len(glyph) > 2 or glyph.isascii():
+    tail = "\n".join(lines[-30:])
+    if "❯" in tail:
         return False
-    return verb.endswith("\u2026") or verb.endswith("ing\u2026") or "\u2026" in verb
+    last = lines[-1].rstrip()
+    if not _RE_SHELL_SIGIL_TAIL.search(last):
+        return False
+    return bool(_RE_SHELL_PROMPT_ANCHOR.search(last))
 
 
 def has_ready_prompt(output: str) -> bool:
@@ -199,6 +281,15 @@ class BrainSession:
     # TTS. Previously we spoke "I took too long on that. Try again."
     # which itself re-entered the mic and perpetuated the problem.
     _TIMEOUT_REPLY = ""
+    # Number of consecutive polls a dead-shell signature must persist
+    # before we conclude Claude exited. A single poll can land in a
+    # transient state (pane mid-redraw, scrollback briefly cleared)
+    # right after send-keys, so we require a few in a row. With the
+    # 100 ms poll interval this means ~0.5 s of confirmed shell prompt
+    # before we bail — three orders of magnitude faster than the
+    # 480 s ceiling, and short enough that the user just hears Hope
+    # surface the recovery message instead of staring at a stuck orb.
+    _DEAD_PANE_CONFIRM_POLLS = 5
 
     def __init__(
         self,
@@ -249,36 +340,52 @@ class BrainSession:
             # Format: "[2026-05-09 13:14:08 -0500] <message>".
             stamp = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime())
             stamped = f"[{stamp}] {message}"
-            # send-keys -l (literal) so shell metachars in the transcript
-            # don't get interpreted; followed by Enter to submit.
+            # Atomic submit: append a literal CR (\r, byte 0x0D) to the
+            # payload so the text + the submit signal arrive as one
+            # contiguous byte stream on the pane's stdin. Splitting
+            # ``send-keys -l -- text`` and ``send-keys Enter`` across
+            # two tmux calls produced a reproducible failure mode where
+            # the message sat in Claude Code's input box (with the
+            # ``❯ [stamp] …`` prefix) for the full 480 s send_timeout —
+            # the Enter call apparently landed during a pane repaint,
+            # or while Claude was in a transient state that swallowed
+            # the keysym. With one call there's no inter-call gap and
+            # nothing for a repaint to race against. The trailing ``\r``
+            # is exactly what tmux's ``Enter`` key-name resolves to, so
+            # behaviour for happy-path turns is identical.
+            submit_payload = stamped + "\r"
             r1 = self._orchestrator._tmux(
-                ["tmux", "send-keys", "-t", target, "-l", "--", stamped],
+                ["tmux", "send-keys", "-t", target, "-l", "--", submit_payload],
                 check=False,
             )
-            r2 = self._orchestrator._tmux(
-                ["tmux", "send-keys", "-t", target, "Enter"],
-                check=False,
-            )
+            # Compat shim — older readers expect both r1 and r2.
+            r2 = r1
             logger.info(
                 "BrainSession.send: dispatched to pane=%s target=%s "
-                "text_rc=%s enter_rc=%s text=%r",
+                "rc=%s text=%r",
                 self._pane_id,
                 target,
                 r1.returncode,
-                r2.returncode,
                 message[:80],
             )
-            if r1.returncode != 0 or r2.returncode != 0:
+            if r1.returncode != 0:
                 logger.warning(
                     "BrainSession.send: tmux send-keys non-zero — "
-                    "text_stderr=%r enter_stderr=%r",
+                    "stderr=%r",
                     (r1.stderr or "")[:200],
-                    (r2.stderr or "")[:200],
                 )
 
             deadline = time.monotonic() + self._send_timeout_sec
             response = ""
             poll_count = 0
+            dead_pane_streak = 0
+            # Recovery: if after ~1 s the message is still showing in
+            # Claude's input box (line starts with ``❯`` and contains
+            # the message_needle), the atomic-CR submit didn't take —
+            # press Enter once more via a dedicated send-keys call. One
+            # retry is the cap; if a second submit doesn't budge it the
+            # pane is in a state worth letting the normal timeout flag.
+            input_retry_fired = False
             # Match against a stable substring of the actual sent text
             # (which now starts with the timestamp prefix) so the
             # response-extraction needle still anchors correctly.
@@ -294,6 +401,32 @@ class BrainSession:
                 cleaned = strip_ansi(raw)
                 poll_count += 1
 
+                # Stuck-input recovery. After ~1 s the message should
+                # have left the input box and be visible in scrollback.
+                # If it's still in the input box (``❯ [stamp] …``), the
+                # submit didn't fire — force one more Enter.
+                if (
+                    not input_retry_fired
+                    and poll_count * self._poll_interval_sec >= 1.0
+                    and self._message_still_in_input_box(cleaned, message_prefix)
+                ):
+                    logger.warning(
+                        "BrainSession.send: message still in input box after "
+                        "%.1fs — re-sending Enter to pane=%s",
+                        poll_count * self._poll_interval_sec, self._pane_id,
+                    )
+                    try:
+                        self._orchestrator._tmux(
+                            ["tmux", "send-keys", "-t", target, "Enter"],
+                            check=False,
+                        )
+                    except Exception:
+                        logger.debug(
+                            "stuck-input recovery: tmux send-keys raised",
+                            exc_info=True,
+                        )
+                    input_retry_fired = True
+
                 # Heartbeat so logs show the loop is alive while Claude thinks.
                 if poll_count % heartbeat_every == 0:
                     elapsed = int(
@@ -303,6 +436,29 @@ class BrainSession:
                     logger.info(
                         "BrainSession: waiting for response... (%ds)", elapsed
                     )
+
+                # Dead-pane short-circuit. If the Claude CLI exited (the
+                # most common cause of "stuck thinking"), the pane drops
+                # to a zsh/bash prompt — polling for ❯ would otherwise
+                # waste the entire 8-minute timeout. We ask the
+                # orchestrator (which queries tmux's pane_current_command
+                # directly) rather than guessing from the pane's text
+                # content, since a stale ❯ in scrollback can survive long
+                # after Claude died. Confirm across a few polls so a
+                # transient mid-redraw doesn't trip the bail.
+                if hasattr(self._orchestrator, "is_brain_pane_alive") and \
+                        not self._orchestrator.is_brain_pane_alive(self._pane_id):
+                    dead_pane_streak += 1
+                    if dead_pane_streak >= self._DEAD_PANE_CONFIRM_POLLS:
+                        logger.warning(
+                            "BrainSession.send: brain pane %s foreground is "
+                            "a shell — Claude CLI exited. Bailing after "
+                            "%d confirmed dead-pane polls.",
+                            self._pane_id, dead_pane_streak,
+                        )
+                        return self._TIMEOUT_REPLY
+                else:
+                    dead_pane_streak = 0
 
                 if has_ready_prompt(cleaned) and message_prefix in cleaned:
                     response = self._extract_response(cleaned, stamped)
@@ -321,6 +477,61 @@ class BrainSession:
         except Exception as exc:  # pragma: no cover — defensive
             logger.exception("BrainSession.send failed: %s", exc)
             return "Something went wrong processing that. Try again."
+
+    @staticmethod
+    def _message_still_in_input_box(pane_output: str, message_prefix: str) -> bool:
+        """True iff the message is currently sitting in Claude's input
+        box rather than having moved to the scrollback.
+
+        Claude Code 2.x renders ``❯`` on BOTH the live input box AND
+        on every submitted message that's now in scrollback, so "starts
+        with ❯" alone can't distinguish the two states.
+
+        The robust signal: after the message line, has ANY "Claude
+        accepted the submit" marker appeared? Those markers are:
+
+        * A later ``❯`` line that DOESN'T carry the message_prefix
+          (the new empty input box), OR
+        * A spinner line (``_is_thinking_line``), OR
+        * A completion marker (``_RE_COMPLETION_MARKER``), OR
+        * Any ``⏺`` line (Claude is producing a reply).
+
+        If none of those appear after the message line, the submit
+        didn't take.
+
+        Anchoring on these markers instead of "last ❯ line" prevents
+        the recovery from misfiring during the brief window right
+        after submit where Claude has accepted the keystroke but
+        hasn't redrawn the input box yet — previously this race made
+        the retry fire on every healthy turn.
+        """
+        if not message_prefix:
+            return False
+        lines = pane_output.split("\n")
+        msg_idx = -1
+        for i in range(len(lines) - 1, -1, -1):
+            if message_prefix in lines[i]:
+                msg_idx = i
+                break
+        if msg_idx == -1:
+            return False
+        for line in lines[msg_idx + 1:]:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            # New empty input box (the live ❯ after the message scrolled up).
+            if stripped.startswith("❯") and message_prefix not in line:
+                return False
+            # Claude is actively thinking — the keystroke was accepted.
+            if _is_thinking_line(line):
+                return False
+            # Claude finished thinking (e.g. "✻ Worked for 3s").
+            if _RE_COMPLETION_MARKER.match(stripped):
+                return False
+            # Claude is emitting prose (the ⏺ bullet at the start of a reply).
+            if stripped.startswith("⏺"):
+                return False
+        return True
 
     @staticmethod
     def _extract_response(pane_output: str, sent_message: str) -> str:
@@ -392,6 +603,29 @@ class BrainSession:
             # response prose.
             if _RE_COMPLETION_MARKER.match(line):
                 continue
+            # Live status spinner ("✳ Skedaddling… (4s · ↑ 125 tokens …)").
+            # Two-tier filter so glyph rotations AND wrap continuations
+            # both get caught:
+            #   1. _RE_STATUS_SPINNER — whole-line shape, broad glyph
+            #      tolerance.
+            #   2. _RE_TOKEN_READOUT — substring match on the
+            #      "(<Ns> · … tokens …)" parenthetical, which kills any
+            #      wrap-continuation that lost its leading glyph (e.g.
+            #      a bare "· Marinating… (9s · ↓ 163 tokens …)").
+            if _RE_TOKEN_READOUT.search(line):
+                continue
+            # Wrap continuation tail ("thinking with xhigh effort)" or
+            # "with high effort)") — Claude Code's stats parenthetical
+            # often wraps in narrow panes and the closing fragment lands
+            # on its own line after the digit-bearing line is already gone.
+            if _RE_READOUT_WRAP_TAIL.match(line):
+                continue
+            if _RE_STATUS_SPINNER.search(line):
+                continue
+            # Footer hint fragments ("and PRs", "for history and PRs") —
+            # part of Claude Code's persistent help text, never response.
+            if _RE_HISTORY_PR_HINT.match(line):
+                continue
             if line.startswith("?") and "shortcut" in line:
                 continue
             if "esc to interrupt" in line:
@@ -428,6 +662,7 @@ class BrainSession:
 __all__ = [
     "BrainSession",
     "has_ready_prompt",
+    "looks_like_dead_pane",
     "strip_ansi",
     "strip_formatting_for_tts",
 ]

@@ -14,6 +14,7 @@ import pytest
 from hope.voice.brain_session import (
     BrainSession,
     has_ready_prompt,
+    looks_like_dead_pane,
     strip_ansi,
     strip_formatting_for_tts,
 )
@@ -45,19 +46,40 @@ class FakeOrchestrator:
         self,
         pane_id: str = "hope-abcd",
         pane_outputs: Optional[List[str]] = None,
+        brain_alive: bool = True,
     ) -> None:
         self.registry = _FakeRegistry(pane_id)
         self._pane_outputs = list(pane_outputs or [])
         self.tmux_calls: List[List[str]] = []
         self.capture_calls: int = 0
+        self._brain_alive = brain_alive
 
     def capture_pane(self, pane_id: str, lines: int = 200) -> str:
         self.capture_calls += 1
         if not self._pane_outputs:
             return ""
         if len(self._pane_outputs) == 1:
-            return self._pane_outputs[0]
-        return self._pane_outputs.pop(0)
+            out = self._pane_outputs[0]
+        else:
+            out = self._pane_outputs.pop(0)
+        return self._substitute_stamped(out)
+
+    def _substitute_stamped(self, output: str) -> str:
+        """Replace the ``__STAMPED__`` placeholder with the most recent
+        literal send-keys payload (minus the trailing CR if any). Lets
+        tests describe pane content that references the live stamp the
+        session generated, without hard-coding wall-clock values.
+        """
+        if "__STAMPED__" not in output:
+            return output
+        for cmd in reversed(self.tmux_calls):
+            if "send-keys" in cmd and "-l" in cmd and isinstance(cmd[-1], str):
+                payload = cmd[-1].rstrip("\r")
+                return output.replace("__STAMPED__", payload)
+        return output
+
+    def is_brain_pane_alive(self, pane_id: str) -> bool:
+        return self._brain_alive
 
     def _tmux(self, cmd, *, check: bool = True, **kwargs):
         self.tmux_calls.append(cmd)
@@ -98,6 +120,82 @@ def test_has_ready_prompt_only_checks_last_six_nonempty_lines():
     # ready prompt.
     old = "\n".join(["esc to interrupt"] + ["filler"] * 10 + ["❯ "])
     assert has_ready_prompt(old) is True
+
+
+def test_has_ready_prompt_false_on_eight_spoked_asterisk_spinner():
+    # ✳ U+2733 is the spinner glyph Claude Code 2.x uses for
+    # "Skedaddling…" / "Ruminating…". Before the fix this codepoint
+    # was missing from _SPINNER_GLYPHS, so has_ready_prompt returned
+    # True mid-turn and the status text got scraped + spoken.
+    pane = (
+        "> [2026-05-13 14:02:20 -0500] How are you doing today?\n"
+        "✳ Skedaddling… (4s · ↑ 125 tokens · thought for 1s)\n"
+        "─" * 40 + "\n"
+        "❯ \n"
+        "─" * 40 + "\n"
+    )
+    assert has_ready_prompt(pane) is False
+
+
+def test_has_ready_prompt_false_on_ruminating_spinner():
+    pane = (
+        "> [stamp] question\n"
+        "✳ Ruminating… (3s · ↑ 129 tokens · thinking with xhigh effort)\n"
+        "❯ \n"
+    )
+    assert has_ready_prompt(pane) is False
+
+
+def test_has_ready_prompt_false_on_wrap_continuation_bare_middot():
+    # Real-world capture: the spinner glyph wrapped onto the previous
+    # visual line and the next line starts with a bare middle dot
+    # carrying the stats readout. The parenthetical signature ("9s · ↓
+    # 163 tokens …") must still register as thinking, regardless of the
+    # missing leading glyph — otherwise has_ready_prompt fires too early
+    # and the readout gets scraped + spoken aloud.
+    pane = (
+        "> [stamp] question\n"
+        "· Marinating… (9s · ↓ 163 tokens · thought for 5s)\n"
+        "❯ \n"
+    )
+    assert has_ready_prompt(pane) is False
+
+
+# ---------------------------------------------------------------------------
+# looks_like_dead_pane — detects the "Claude CLI exited" failure mode
+# ---------------------------------------------------------------------------
+
+
+def test_looks_like_dead_pane_true_on_zsh_prompt_tail():
+    pane = (
+        "Resume this session with:\n"
+        "claude --resume 29045ecf-0e78-41b2-819b-41f5c32479f6\n"
+        "joelc@Cedrics-MacBook-Air Hope %\n"
+    )
+    assert looks_like_dead_pane(pane) is True
+
+
+def test_looks_like_dead_pane_true_on_bash_prompt():
+    pane = "some output\nuser@box:~$\n"
+    assert looks_like_dead_pane(pane) is True
+
+
+def test_looks_like_dead_pane_false_when_claude_chrome_present():
+    # A live Claude pane has ❯ in the tail even when idle.
+    pane = "old shell prompt joelc@host %\n\n\n❯ \n"
+    assert looks_like_dead_pane(pane) is False
+
+
+def test_looks_like_dead_pane_false_on_empty():
+    assert looks_like_dead_pane("") is False
+    assert looks_like_dead_pane("   \n\n  ") is False
+
+
+def test_looks_like_dead_pane_ignores_dollar_amounts_mid_line():
+    # A line like "$3.2 billion" must not register as a shell prompt;
+    # the sigil has to be at end-of-line after whitespace.
+    pane = "they spent $3.2 billion on it\n❯ "
+    assert looks_like_dead_pane(pane) is False
 
 
 # ---------------------------------------------------------------------------
@@ -206,6 +304,72 @@ def test_extract_response_strips_esc_to_interrupt_line():
     assert got == "Hi there."
 
 
+def test_extract_response_strips_live_status_spinner():
+    # The pane has a real ⏺ reply AND a status spinner Claude Code rendered
+    # while finishing a follow-up tool call. The spinner has U+2026 + a
+    # parenthetical "(4s · ↑ ... tokens · ...)" — exactly the leak that
+    # was being read aloud. The spinner must be filtered out.
+    pane = (
+        "❯ play eminem\n"
+        "⏺ Playing Eminem — Without Me on YouTube.\n"
+        "✳ Skedaddling… (4s · ↑ 125 tokens · thought for 1s)\n"
+        "❯ "
+    )
+    got = BrainSession._extract_response(pane, "play eminem")
+    assert "Skedaddling" not in got
+    assert "tokens" not in got
+    assert "Without Me" in got
+
+
+def test_extract_response_strips_running_stop_hook_variant():
+    # Variant where the parenthetical starts with text instead of "Ns":
+    # "(running stop hook · 4s · ↓ 118 tokens · thinking with xhigh effort)"
+    # AND wraps onto two lines. Both lines must be filtered.
+    pane = (
+        "❯ math question\n"
+        "⏺ Eight — multiplication first, then add.\n"
+        "· Metamorphosing… (running stop hook · 4s · ↓ 118 tokens ·\n"
+        "thinking with xhigh effort)\n"
+        "❯ "
+    )
+    got = BrainSession._extract_response(pane, "math question")
+    assert "tokens" not in got
+    assert "Metamorphosing" not in got
+    assert "thinking with xhigh effort" not in got
+    assert "Eight" in got
+
+
+def test_extract_response_strips_wrap_continuation_status_line():
+    # The bug Joel hit: leading glyph wrapped onto previous visual line,
+    # leaving a bare "·" continuation that carries the token readout.
+    # The substring filter on _RE_TOKEN_READOUT must kill it regardless
+    # of leading glyph.
+    pane = (
+        "❯ do the thing\n"
+        "⏺ Done.\n"
+        "· Marinating… (9s · ↓ 163 tokens · thought for 5s)\n"
+        "❯ "
+    )
+    got = BrainSession._extract_response(pane, "do the thing")
+    assert "Marinating" not in got
+    assert "tokens" not in got
+    assert "163" not in got
+    assert got == "Done."
+
+
+def test_extract_response_strips_history_pr_footer_hint():
+    # The "and PRs" fragment of Claude Code's footer hint sometimes
+    # wraps onto its own line in the capture; it should never be spoken.
+    pane = (
+        "❯ what now\n"
+        "⏺ Done.\n"
+        "and PRs\n"
+        "❯ "
+    )
+    got = BrainSession._extract_response(pane, "what now")
+    assert got == "Done."
+
+
 def test_extract_response_returns_empty_when_no_agent_bullet():
     # Race: the brain hasn't started replying yet but a stale ❯ from the
     # previous turn is still in the pane, AND the just-typed user message
@@ -267,15 +431,101 @@ def test_send_returns_reply_when_pane_becomes_ready():
     )
     reply = session.send("hi")
     assert reply == "Hello there."
-    # send-keys -l + Enter were dispatched. The literal payload now
-    # carries a leading timestamp prefix, so we check the last cmd
-    # element ENDS WITH the original message rather than equals it.
+    # send-keys -l was dispatched with the atomic CR-appended payload.
+    # Now a SINGLE tmux call carries text + submit; the previous "Enter"
+    # follow-up call only fires in the stuck-input recovery path.
     sent_cmds = [c for c in orch.tmux_calls if "send-keys" in c]
-    assert any(
-        "-l" in c and isinstance(c[-1], str) and c[-1].endswith("hi")
-        for c in sent_cmds
+    happy_path_submit = [
+        c for c in sent_cmds
+        if "-l" in c and isinstance(c[-1], str) and c[-1].endswith("hi\r")
+    ]
+    assert happy_path_submit, f"expected one literal send ending in 'hi\\r', got {sent_cmds!r}"
+    # No standalone "Enter" call on the happy path — that's the bug
+    # the atomic submit closes.
+    assert not any(c[-1] == "Enter" for c in sent_cmds)
+
+
+def test_send_retries_enter_when_message_stuck_in_input_box():
+    # The bug Joel hit on "Open Instagram and message Bright": the text
+    # arrived in Claude's input box (line starts with ``❯`` + the
+    # stamp/message) but the submit signal didn't take, so the message
+    # sat there for the full 480 s send_timeout. With the recovery, the
+    # daemon detects the stuck shape after ~1 s and fires an extra Enter.
+    # In the stuck state, the message is the LAST ❯ line — no empty
+    # input box has appeared yet. This is exactly what we saw for the
+    # "Open Instagram" turn that hung for 480 s. The ``__STAMPED__``
+    # placeholder is substituted by FakeOrchestrator with the actual
+    # literal payload the session built, so the message_prefix lookup
+    # inside _message_still_in_input_box finds the line.
+    stuck_pane = (
+        "────\n"
+        "❯ __STAMPED__\n"
+        "(esc to interrupt)\n"
     )
-    assert any(c[-1] == "Enter" for c in sent_cmds)
+    happy_pane = _pane_after_reply("open instagram", "Opening it now.")
+    # Many polls of stuck shape, then a successful reply. With
+    # poll_interval_sec=0.01 and the 1.0s recovery threshold, the retry
+    # fires after ~100 polls. We seed plenty more stuck polls than that.
+    outputs = [stuck_pane] * 150 + [happy_pane]
+    orch = FakeOrchestrator(pane_outputs=outputs)
+    session = BrainSession(
+        orch,
+        "hope-abcd",
+        poll_interval_sec=0.01,
+        send_timeout_sec=5.0,
+    )
+    reply = session.send("open instagram")
+    assert reply == "Opening it now."
+    # One extra "Enter" call was fired by the recovery — exactly one.
+    enter_calls = [c for c in orch.tmux_calls if c[-1] == "Enter"]
+    assert len(enter_calls) == 1, (
+        f"expected exactly one stuck-input retry, got {len(enter_calls)}: "
+        f"{orch.tmux_calls!r}"
+    )
+
+
+def test_message_still_in_input_box_helper_matches_only_input_lines():
+    # Stuck: nothing below the message line — no spinner, no ⏺, no
+    # later ❯ input box. Claude never accepted the keystroke.
+    pane_stuck = (
+        "────\n"
+        "❯ [2026-stamp] open instagram\n"
+        "────\n"
+    )
+    assert BrainSession._message_still_in_input_box(
+        pane_stuck, "[2026-stamp] open instagram"
+    ) is True
+    # Submitted: Claude is producing prose (⏺ line below the message).
+    pane_submitted = (
+        "❯ [2026-stamp] open instagram\n"
+        "⏺ Doing it now.\n"
+        "✻ Worked for 4s\n"
+        "❯ \n"
+    )
+    assert BrainSession._message_still_in_input_box(
+        pane_submitted, "[2026-stamp] open instagram"
+    ) is False
+    # Mid-redraw race: Claude HAS accepted the keystroke (spinner
+    # below the message) but the new empty ❯ input box hasn't been
+    # drawn yet. The previous implementation would false-positive
+    # here and fire a redundant Enter on every healthy turn — the
+    # spinner check makes that race a no-op.
+    pane_thinking = (
+        "❯ [2026-stamp] open instagram\n"
+        "✶ Stewing… (3s · ↑ 200 tokens · …)\n"
+    )
+    assert BrainSession._message_still_in_input_box(
+        pane_thinking, "[2026-stamp] open instagram"
+    ) is False
+    # Completion marker — Claude just finished, redraw of input box
+    # pending. Also not stuck.
+    pane_just_done = (
+        "❯ [2026-stamp] open instagram\n"
+        "✻ Worked for 4s\n"
+    )
+    assert BrainSession._message_still_in_input_box(
+        pane_just_done, "[2026-stamp] open instagram"
+    ) is False
 
 
 def test_send_times_out_when_no_ready_prompt_appears():
@@ -291,6 +541,33 @@ def test_send_times_out_when_no_ready_prompt_appears():
     )
     reply = session.send("foo")
     assert reply == BrainSession._TIMEOUT_REPLY
+
+
+def test_send_bails_fast_when_pane_dropped_to_shell():
+    # Reproduces the "stuck thinking" bug: Claude CLI exited and the pane
+    # foreground process is now a shell. The orchestrator's
+    # is_brain_pane_alive query (backed by tmux's pane_current_command)
+    # returns False, so send() must bail in seconds, not at the full
+    # send_timeout_sec.
+    orch = FakeOrchestrator(
+        # Anything in capture_pane is irrelevant — we now consult the
+        # orchestrator's foreground-cmd query, not the text.
+        pane_outputs=["unused"],
+        brain_alive=False,
+    )
+    session = BrainSession(
+        orch,
+        "hope-abcd",
+        poll_interval_sec=0.001,
+        send_timeout_sec=60.0,  # would otherwise hang forever in a test
+    )
+    start = time.monotonic()
+    reply = session.send("hello")
+    elapsed = time.monotonic() - start
+    assert reply == BrainSession._TIMEOUT_REPLY
+    # Should bail well under one second — confirms the dead-pane streak
+    # logic short-circuited rather than waiting on send_timeout_sec.
+    assert elapsed < 5.0, f"dead-pane bail took {elapsed:.2f}s, expected <5s"
 
 
 def test_send_returns_empty_when_pane_id_unknown():

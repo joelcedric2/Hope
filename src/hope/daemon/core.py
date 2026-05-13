@@ -337,6 +337,13 @@ class HopeDaemon:
         # window, transcripts without a "Hope ..." prefix are dropped.
         self._last_brain_turn_at: float = 0.0
         self._conversation_window_sec: float = 30.0
+        # Has a brain turn actually completed since the most recent wake?
+        # The followup-ack-skip heuristic uses this so the FIRST turn
+        # after wake always gets an ack — without this, the wake handler
+        # nudges ``_last_brain_turn_at`` to ``now`` and any short opener
+        # like "we go." trips skip_ack=True, leaving Hope silent on the
+        # very first request.
+        self._had_brain_turn_since_wake: bool = False
         # Rolling log of recent acks so the categorical picker avoids
         # repeating herself turn-to-turn.
         self._recent_acks: list[str] = []
@@ -1246,6 +1253,9 @@ class HopeDaemon:
             # but shifted up so a quick follow-up doesn't fall outside
             # the window during the long pane-spawn.
             self._last_brain_turn_at = time.monotonic()
+            # First user request after wake should always trigger an
+            # ack — even if the transcript text looks like a follow-up.
+            self._had_brain_turn_since_wake = False
             try:
                 orch.start()
             except Exception:
@@ -1927,6 +1937,31 @@ class HopeDaemon:
         turn = VoiceTurn(user_transcript=text, brain_request=text)
         reply: str = ""
         try:
+            # Auto-heal a dropped brain. If the Claude CLI exited since
+            # the last turn (manual /quit, OAuth re-auth, crash) the
+            # pane is back at a zsh prompt — send-keys would land at
+            # the shell and BrainSession would burn its 8-minute timeout
+            # polling for a ❯ that never appears. ensure_brain_alive
+            # relaunches claude in place and waits for it to settle.
+            orch = self._orchestrator
+            if orch is not None and hasattr(orch, "ensure_brain_alive"):
+                try:
+                    revived = not orch.is_brain_pane_alive(main_id)
+                    if revived:
+                        _sys.stderr.write(
+                            f"[BRAIN-DEAD] pane={main_id} — relaunching claude\n"
+                        )
+                        _sys.stderr.flush()
+                    ok = orch.ensure_brain_alive(main_id)
+                    if not ok:
+                        logger.warning(
+                            "brain worker: ensure_brain_alive returned False "
+                            "for pane=%s — proceeding anyway", main_id,
+                        )
+                except Exception:
+                    logger.exception(
+                        "brain worker: ensure_brain_alive raised — proceeding",
+                    )
             session = self._get_brain_session(main_id)
             logger.info(
                 "brain worker: sending to pane=%s text=%r",
@@ -1957,8 +1992,10 @@ class HopeDaemon:
             skip_ack = False
             try:
                 from hope.learning.acks_bank import categorize as _cat
-                if _cat(text) == "followup" and self._last_brain_turn_at > 0 and \
-                   (time.monotonic() - self._last_brain_turn_at) \
+                if _cat(text) == "followup" \
+                   and self._had_brain_turn_since_wake \
+                   and self._last_brain_turn_at > 0 \
+                   and (time.monotonic() - self._last_brain_turn_at) \
                    <= self._conversation_window_sec:
                     skip_ack = True
             except Exception:
@@ -2049,6 +2086,9 @@ class HopeDaemon:
             # Open the conversation window so the user's next utterance
             # doesn't require re-prefixing with "Hope".
             self._last_brain_turn_at = time.monotonic()
+            # Subsequent followup-shaped turns inside the window may now
+            # skip their ack — the first turn since wake just completed.
+            self._had_brain_turn_since_wake = True
             turn.ended_at = time.time()
             turn.duration_seconds = max(0.0, turn.ended_at - turn.started_at)
             self._record_voice_turn(turn)
