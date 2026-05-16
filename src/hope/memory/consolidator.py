@@ -6,11 +6,12 @@ people**, and writes them back to structured namespaces where the
 proactive-recall loop (commitments) and future UI surfaces (themes,
 people) can find them.
 
-Why a subprocess: the consolidator needs Claude-quality extraction but
-shouldn't touch Hope's live brain tmux pane. ``claude -p`` gives us a
-one-shot, non-interactive call on the Max subscription with a tight
-system prompt. Mean wall-time on M-series ≈ 8–20 s per run depending on
-corpus size.
+Brain dispatch: we route through the daemon's ``one_shot_brain`` control
+command, which spawns an ephemeral specialist pane (interactive
+``claude --dangerously-skip-permissions``) on the Max subscription. The
+legacy ``claude -p`` path moves onto Anthropic's metered Agent SDK
+credit pool on 2026-06-15, so we don't use it. Mean wall-time on
+M-series ≈ 10–25 s per run including specialist boot.
 
 Idempotence: we track ``last_run_ts`` in ``~/.hope/consolidator-state.json``
 so each run only reads rows *newer* than the previous run (with a small
@@ -164,34 +165,44 @@ Return ONLY the JSON object. No preamble, no epilogue.
 
 
 def _run_claude(prompt: str, timeout: int = CLAUDE_TIMEOUT_SEC) -> Optional[str]:
-    """Invoke ``claude -p`` with the consolidator prompt. Returns stdout
-    or None on any failure."""
+    """Dispatch the consolidator prompt to a Hope brain.
+
+    Talks to the daemon's ``one_shot_brain`` control command, which
+    spawns an ephemeral specialist (interactive ``claude`` on Max) and
+    returns its reply. Returns ``None`` on any failure — caller treats
+    that as "skip this run, try again next night".
+    """
     try:
-        result = subprocess.run(
-            [
-                "claude", "-p",
-                "--effort", "medium",
-                "--append-system-prompt", _SYSTEM_PROMPT,
-                prompt,
-            ],
-            capture_output=True, text=True,
-            timeout=timeout,
-            check=False,
+        from hope.daemon.core import CONTROL_SOCKET, send_control
+    except Exception as exc:
+        logger.warning("consolidator: cannot import daemon control client: %s",
+                       exc)
+        return None
+    try:
+        resp = send_control(
+            "one_shot_brain",
+            {
+                "prompt": prompt,
+                "role": "consolidator",
+                "system_prompt": _SYSTEM_PROMPT,
+                "timeout": float(timeout),
+            },
+            socket_path=CONTROL_SOCKET,
+            # The client-side wait must outrun the server-side spawn +
+            # work budget; +30s covers the specialist boot.
+            timeout=float(timeout) + 30.0,
         )
     except FileNotFoundError:
-        logger.warning("consolidator: `claude` binary not on PATH")
-        return None
-    except subprocess.TimeoutExpired:
-        logger.warning("consolidator: claude -p timed out after %ds", timeout)
+        logger.warning("consolidator: daemon not running — control socket missing")
         return None
     except Exception as exc:  # noqa: BLE001
-        logger.warning("consolidator: claude spawn failed: %s", exc)
+        logger.warning("consolidator: control socket call failed: %s", exc)
         return None
-    if result.returncode != 0:
-        logger.warning("consolidator: claude exited %s stderr=%r",
-                       result.returncode, result.stderr[:300])
+    if not resp.get("ok"):
+        logger.warning("consolidator: one_shot_brain returned error=%r",
+                       resp.get("error"))
         return None
-    return result.stdout
+    return resp.get("reply") or None
 
 
 _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.DOTALL)

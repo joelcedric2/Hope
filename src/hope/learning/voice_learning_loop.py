@@ -38,6 +38,12 @@ LEARNING_DIR = DEFAULT_CONFIG_DIR / "learning"
 ACKS_PATH = LEARNING_DIR / "acks.json"
 WAKE_PATH = LEARNING_DIR / "wake_phrases.json"
 SKILL_OVERLAY_DIR = LEARNING_DIR / "skills"
+RECIPE_LEDGER_PATH = LEARNING_DIR / "promoted_recipes.json"
+
+
+# Promote turns that score this well or better. The default scorer floors
+# at 0.5 and tops out at 1.0, so 0.75 selects the upper half of "good".
+RECIPE_PROMOTE_THRESHOLD = 0.75
 
 
 DEFAULT_ACKS: Tuple[str, ...] = (
@@ -224,6 +230,110 @@ def evolve_wake_phrases(turns: Sequence[VoiceTurn]) -> List[str]:
 
 
 # ---------------------------------------------------------------------------
+# Recipe promotion — high-scoring turns become reusable memory
+# ---------------------------------------------------------------------------
+
+
+def _load_promoted_ledger() -> set[str]:
+    """Return the set of turn_ids we've already promoted to recipe memory."""
+    try:
+        raw = RECIPE_LEDGER_PATH.read_text()
+    except (FileNotFoundError, OSError):
+        return set()
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return set()
+    ids = data.get("promoted") if isinstance(data, dict) else data
+    if not isinstance(ids, list):
+        return set()
+    return {str(x) for x in ids if x}
+
+
+def _save_promoted_ledger(ids: set[str]) -> None:
+    _ensure_parent(RECIPE_LEDGER_PATH)
+    # Cap the ledger — anything older than the most recent 2000 turns is
+    # safe to forget; we never re-evaluate a turn that age, and the
+    # underlying recipe memory persists in the RAG store regardless.
+    trimmed = list(ids)[-2000:]
+    RECIPE_LEDGER_PATH.write_text(
+        json.dumps({"promoted": trimmed}, indent=2, ensure_ascii=False)
+    )
+
+
+def promote_recipes(
+    turns: Sequence[VoiceTurn],
+    *,
+    threshold: float = RECIPE_PROMOTE_THRESHOLD,
+) -> List[str]:
+    """Store high-scoring turns as `recipe` memories for future recall.
+
+    Each promoted turn becomes a single memory entry shaped like
+    ``Q: <transcript>\\nA: <reply>`` with ``kind=recipe``. The RAG backend's
+    vector + keyword fusion will surface them on similar future turns —
+    that's how Hope gets faster at recurring tasks.
+
+    Returns the list of turn_ids newly promoted in this pass.
+    """
+    if not turns:
+        return []
+    try:
+        from hope.memory import get_rag
+    except Exception:
+        logger.debug("recipe promote: RAG import failed", exc_info=True)
+        return []
+    try:
+        rag = get_rag()
+    except Exception:
+        logger.debug("recipe promote: RAG init failed", exc_info=True)
+        return []
+    backend = getattr(rag, "backend", None)
+    if backend is None:
+        return []
+
+    already = _load_promoted_ledger()
+    promoted: List[str] = []
+    for t in turns:
+        if t.turn_id in already:
+            continue
+        if t.score is None or t.score < threshold:
+            continue
+        if t.error:
+            continue
+        user = (t.user_transcript or "").strip()
+        reply = (t.brain_reply_full or t.brain_reply_head or "").strip()
+        if not user or not reply:
+            continue
+        body = f"Q: {user[:400]}\nA: {reply[:800]}"
+        try:
+            backend.store(
+                body,
+                source=f"recipe:{t.turn_id}",
+                metadata={
+                    "kind": "recipe",
+                    "turn_id": t.turn_id,
+                    "score": round(float(t.score), 3),
+                    "skills": list(t.skill_tags or []),
+                },
+            )
+        except Exception:
+            logger.debug("recipe promote: store failed turn=%s",
+                         t.turn_id, exc_info=True)
+            continue
+        promoted.append(t.turn_id)
+        already.add(t.turn_id)
+
+    if promoted:
+        try:
+            _save_promoted_ledger(already)
+        except Exception:
+            logger.debug("recipe promote: ledger save failed", exc_info=True)
+        logger.info("recipe-promote: stored %d recipes (turn_ids=%s)",
+                    len(promoted), promoted[:5])
+    return promoted
+
+
+# ---------------------------------------------------------------------------
 # Background loop
 # ---------------------------------------------------------------------------
 
@@ -315,6 +425,7 @@ class VoiceLearningLoop:
 
         ack_result = evolve_acks(recent_scored)
         wake_phrases = evolve_wake_phrases(recent_scored)
+        promoted = promote_recipes(recent_scored)
 
         skill_run = False
         if self._cfg.nightly_skill_optimize and self._skill_hook is not None:
@@ -335,6 +446,7 @@ class VoiceLearningLoop:
             "window_turns": len(recent_scored),
             "ack_pruned": ack_result.pruned,
             "wake_phrases": wake_phrases,
+            "recipes_promoted": promoted,
             "skill_optimize_run": skill_run,
         }
 

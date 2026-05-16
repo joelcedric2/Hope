@@ -26,6 +26,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createWriteStream } from "node:fs";
 import fs from "node:fs/promises";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
@@ -301,37 +302,108 @@ export function buildFixerPrompt({ testOut, changed, iteration, maxIterations })
   ].join("\n");
 }
 
-function runFixer({ claudeBin, cwd, prompt, timeoutMs }) {
+// Talk to Hope's daemon control socket and run the fixer as an ephemeral
+// specialist (interactive `claude` on Max). Returns the same shape the
+// legacy `claude -p` runner returned so the call sites don't notice.
+//
+// Why: post-2026-06-15 every `claude -p` invocation bills against a
+// separate Agent SDK credit pool. Specialist spawn stays on the Max
+// subscription. `claudeBin` is no longer needed at this layer.
+function runFixer({ cwd, prompt, timeoutMs }) {
   return new Promise((resolve) => {
     const started = Date.now();
-    // `-p` = print (non-interactive). Inherits the user's Max auth.
-    const proc = spawn(
-      claudeBin,
-      ["-p", "--dangerously-skip-permissions", prompt],
-      { cwd, env: process.env }
-    );
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
+    const socketPath =
+      process.env.HOPE_CONTROL_SOCKET ||
+      path.join(os.homedir(), ".hope/daemon.sock");
+    // Prepend a cwd hint so the specialist (which boots in Hope's project
+    // dir by default) knows where to edit files when iterating a
+    // different repo.
+    const framedPrompt =
+      `Working directory: ${cwd}\n\n` +
+      prompt +
+      `\n\nWhen done, emit a short status line via \`hope-send to:hope "<msg>"\`` +
+      ` so the iterate loop can re-run the tests.`;
+    const serverTimeoutSec = Math.max(30, Math.floor(timeoutMs / 1000));
+    const reqLine =
+      JSON.stringify({
+        cmd: "one_shot_brain",
+        payload: {
+          prompt: framedPrompt,
+          role: "coder",
+          timeout: serverTimeoutSec,
+        },
+      }) + "\n";
+
+    const client = net.createConnection(socketPath);
+    let buf = "";
+    let settled = false;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      try { client.destroy(); } catch {}
+      resolve({ ...result, elapsed_ms: Date.now() - started });
+    };
+
     const timer = setTimeout(() => {
-      timedOut = true;
-      proc.kill("SIGKILL");
-    }, timeoutMs);
-    proc.stdout.on("data", (c) => (stdout += c.toString()));
-    proc.stderr.on("data", (c) => (stderr += c.toString()));
-    proc.on("close", (code) => {
+      finish({
+        exit_code: -1,
+        timed_out: true,
+        stdout: "",
+        stderr: `iterate: daemon one_shot_brain timed out after ${timeoutMs}ms`,
+      });
+    }, timeoutMs + 30_000);
+
+    client.on("connect", () => {
+      client.write(reqLine);
+      try { client.end(); } catch {}
+    });
+    client.on("data", (c) => (buf += c.toString("utf8")));
+    client.on("end", () => {
       clearTimeout(timer);
-      resolve({
-        exit_code: code,
-        timed_out: timedOut,
-        stdout,
-        stderr,
-        elapsed_ms: Date.now() - started,
+      const line = buf.split("\n", 1)[0].trim();
+      if (!line) {
+        return finish({
+          exit_code: -1,
+          timed_out: false,
+          stdout: "",
+          stderr: "iterate: daemon returned empty response",
+        });
+      }
+      let resp;
+      try { resp = JSON.parse(line); } catch (e) {
+        return finish({
+          exit_code: -1,
+          timed_out: false,
+          stdout: "",
+          stderr: `iterate: malformed daemon response: ${line.slice(0, 200)}`,
+        });
+      }
+      if (!resp.ok) {
+        return finish({
+          exit_code: 1,
+          timed_out: false,
+          stdout: "",
+          stderr: `iterate: one_shot_brain error: ${resp.error || "unknown"}`,
+        });
+      }
+      finish({
+        exit_code: 0,
+        timed_out: false,
+        stdout: String(resp.reply || ""),
+        stderr: "",
       });
     });
-    proc.on("error", (err) =>
-      resolve({ exit_code: -1, error: err.message, stdout, stderr, elapsed_ms: Date.now() - started })
-    );
+    client.on("error", (err) => {
+      clearTimeout(timer);
+      finish({
+        exit_code: -1,
+        timed_out: false,
+        stdout: "",
+        stderr: `iterate: daemon socket error: ${err.message} ` +
+                `(is the Hope daemon running? socket=${socketPath})`,
+      });
+    });
   });
 }
 

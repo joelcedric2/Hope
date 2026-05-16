@@ -456,6 +456,54 @@ class HopeDaemon:
         )
         return [t for t in cleaned.split() if t]
 
+    def _strip_recent_echo(self, text: str) -> Optional[str]:
+        """Return user-only remainder when *text* starts with Hope's voice.
+
+        Whisper regularly merges Hope's TTS tail with the user's next
+        utterance into one transcript ("Hi sir, I'm online, what can I do
+        for you? Say hi to my friend Amdi."). The leading-sentence echoes
+        Hope; the trailing sentences are real user content. Dropping the
+        whole transcript means the user's command is lost.
+
+        Split on sentence boundaries and keep only the trailing sentences
+        whose token overlap with anything Hope recently spoke is below the
+        echo threshold. Returns ``None`` when no clean split is available
+        or the remainder is too short to be a real instruction.
+        """
+        if not text:
+            return None
+        parts = re.split(r"(?<=[.!?])\s+", text.strip())
+        if len(parts) < 2:
+            return None
+        full_tokens = self._tokenize_for_echo(text)
+        if len(full_tokens) < 6:
+            return None
+        now = time.time()
+        with self._echo_lock:
+            active_texts = [t for t, exp in self._echo_log if exp > now]
+        if not active_texts:
+            return None
+        spoken_union: set[str] = set()
+        for s in active_texts:
+            spoken_union.update(self._tokenize_for_echo(s))
+        if not spoken_union:
+            return None
+        keep_from: Optional[int] = None
+        for i, p in enumerate(parts):
+            p_tokens = self._tokenize_for_echo(p)
+            if not p_tokens:
+                continue
+            overlap = sum(1 for t in p_tokens if t in spoken_union)
+            if overlap / len(p_tokens) < 0.3:
+                keep_from = i
+                break
+        if keep_from is None or keep_from == 0:
+            return None
+        remainder = " ".join(parts[keep_from:]).strip()
+        if not remainder or len(self._tokenize_for_echo(remainder)) < 3:
+            return None
+        return remainder
+
     def _is_hope_own_echo(self, text: str) -> bool:
         """Return True if *text* is likely Hope's own voice re-captured.
 
@@ -584,6 +632,32 @@ class HopeDaemon:
         # warm thereafter via keep_alive=300.
 
         self._started_at = time.time()
+        # Billing-isolation guard: if ANTHROPIC_API_KEY is set in this
+        # daemon's environment, every Claude Code subprocess spawned by
+        # Hope (live brain, specialist panes, scheduled jobs) authenticates
+        # via that key instead of the Max subscription. That route bills
+        # per-token immediately, regardless of the 2026-06-15 Agent SDK
+        # split. We don't unset the var (the user may want it for an
+        # explicit test), but we shout about it at boot so it can't be
+        # silently expensive.
+        if os.environ.get("ANTHROPIC_API_KEY"):
+            logger.warning(
+                "ANTHROPIC_API_KEY is set in the daemon environment. "
+                "Claude Code will use this key (metered API billing) "
+                "instead of your Max subscription. Unset it in your "
+                "shell profile or LaunchAgent plist if that's not what "
+                "you want."
+            )
+            try:
+                import sys as _sys
+                _sys.stderr.write(
+                    "[BILLING-WARNING] ANTHROPIC_API_KEY is set — Claude "
+                    "Code will bill per-token, not via Max. Unset to "
+                    "restore Max-subscription auth.\n"
+                )
+                _sys.stderr.flush()
+            except Exception:
+                pass
         logger.info(
             "Hope daemon started (sleeping) pid=%d wake_monitor=%s learning=%s",
             os.getpid(),
@@ -604,6 +678,96 @@ class HopeDaemon:
         except Exception:
             logger.exception("RAG backbone failed to initialize")
             self._rag = None
+
+    def _fetch_memory_context(self, query: str, top_k: int = 3) -> str:
+        """Return a compact `key: snippet` bundle of memories relevant to *query*.
+
+        Empty string when RAG isn't online, the query is too short, or
+        nothing scores above the relevance floor. Caller prepends this
+        to the brain prompt so memory is consulted on every turn — the
+        brain still has its own ``mcp__hope-rag`` tools for deeper lookups,
+        but this guarantees recall happens by default.
+        """
+        if self._rag is None or not query or len(query.strip()) < 4:
+            return ""
+        try:
+            results = self._rag.backend.retrieve(query, top_k=top_k)
+        except Exception:
+            logger.debug("memory context fetch failed", exc_info=True)
+            return ""
+        if not results:
+            return ""
+        bullets: list[str] = []
+        for r in results:
+            snippet = (getattr(r, "content", "") or "").strip()
+            # Collapse newlines so injection stays one tidy line.
+            snippet = " ".join(snippet.split())
+            if not snippet:
+                continue
+            bullets.append(snippet[:140])
+            if len(bullets) >= top_k:
+                break
+        if not bullets:
+            return ""
+        # Cap total injection so a chatty RAG can't blow the prompt budget.
+        joined = " · ".join(bullets)
+        return joined[:320]
+
+    def _store_turn_memory(self, turn: "VoiceTurn") -> None:
+        """Persist `User: … / Hope: …` for this turn so future turns can recall.
+
+        Skips empty turns, errored turns, and the "I lost the thread" fallback.
+        Publishes a MEMORY_STORE event so the dashboard memory panel reflects
+        the write in real time (the watcher tails a separate DB).
+        """
+        if self._rag is None:
+            return
+        user = (turn.user_transcript or "").strip()
+        reply = (turn.brain_reply_head or "").strip()
+        if not user or not reply or turn.error:
+            return
+        # Don't memorise our own fallback or trivial confirmations.
+        if reply.startswith("I lost the thread"):
+            return
+        # Claude Code emits "Standing by." / "Standing by" as its idle
+        # placeholder when a turn has nothing actionable. Storing that
+        # poisons future searches — every "say hi to X" query would
+        # retrieve a Standing-by row and the brain would parrot it.
+        normalized = reply.rstrip(" .!?").lower()
+        if normalized == "standing by":
+            return
+        # Same for lines that are pure status-spinner output (a leading
+        # middle-dot bullet or a recognisable token-readout signature).
+        if reply.lstrip().startswith("·") or "tokens · " in reply:
+            return
+        snippet = f"User: {user[:240]}\nHope: {reply[:240]}"
+        source = f"voice-turn:{int(time.time())}"
+        try:
+            self._rag.backend.store(
+                snippet,
+                source=source,
+                metadata={
+                    "kind": "voice-turn",
+                    "turn_id": getattr(turn, "turn_id", ""),
+                    "ack": getattr(turn, "ack_spoken", "") or "",
+                },
+            )
+        except Exception:
+            logger.debug("turn memory store failed", exc_info=True)
+            return
+        try:
+            self._bus.publish(
+                EventType.MEMORY_STORE,
+                {
+                    "key": source,
+                    "namespace": "voice-turn",
+                    "content": snippet[:500],
+                    "created_at": int(time.time() * 1000),
+                    "tags": "voice-turn",
+                },
+            )
+        except Exception:
+            logger.debug("MEMORY_STORE publish failed", exc_info=True)
 
     def _prewarm_gemma(self) -> None:
         """Send a tiny generate request so Ollama loads gemma3:4b.
@@ -1584,22 +1748,45 @@ class HopeDaemon:
                 return
 
         # Echo guard: if Hope is currently speaking, this transcript is
-        # almost certainly her own voice bouncing back through the mic.
+        # almost certainly her own voice bouncing back through the mic —
+        # UNLESS whisper merged her tail with a real user follow-up. In
+        # that case strip the Hope-prefix sentences and process the user
+        # remainder as a fresh transcript.
         if self._speaking.is_set():
-            logger.info(
-                "speech bridge: ignored (Hope is speaking) text=%r", text[:60]
+            remainder = self._strip_recent_echo(text)
+            if remainder is None:
+                logger.info(
+                    "speech bridge: ignored (Hope is speaking) text=%r",
+                    text[:60],
+                )
+                _sys.stderr.write(f"[ECHO-DROP speaking] {text!r}\n")
+                _sys.stderr.flush()
+                return
+            _sys.stderr.write(
+                f"[ECHO-STRIP speaking] dropped Hope-prefix, kept "
+                f"{remainder!r}\n"
             )
-            _sys.stderr.write(f"[ECHO-DROP speaking] {text!r}\n")
             _sys.stderr.flush()
-            return
+            text = remainder
         # Second layer: token-overlap check against recently spoken phrases.
         # Whisper often delivers Hope's own voice 3-5s after TTS ends, by
-        # which time ``_speaking`` has cleared — this catches those.
-        if self._is_hope_own_echo(text):
-            logger.info("speech bridge: ignored (echo match) text=%r", text[:60])
-            _sys.stderr.write(f"[ECHO-DROP match] {text!r}\n")
+        # which time ``_speaking`` has cleared — this catches those. Same
+        # strip-and-keep semantics for trailing user content.
+        elif self._is_hope_own_echo(text):
+            remainder = self._strip_recent_echo(text)
+            if remainder is None:
+                logger.info(
+                    "speech bridge: ignored (echo match) text=%r", text[:60],
+                )
+                _sys.stderr.write(f"[ECHO-DROP match] {text!r}\n")
+                _sys.stderr.flush()
+                return
+            _sys.stderr.write(
+                f"[ECHO-STRIP match] dropped Hope-prefix, kept "
+                f"{remainder!r}\n"
+            )
             _sys.stderr.flush()
-            return
+            text = remainder
         # Third layer — mid-brain speech triage. Classify the incoming
         # transcript into cancel / backchannel / new_turn:
         #   - cancel   → barge in, kill the in-flight brain turn
@@ -2033,6 +2220,13 @@ class HopeDaemon:
                 )
                 ack_thread.start()
 
+            # The brain has its own ``mcp__hope-rag__memory_*`` tools and
+            # its CLAUDE.md tells it to recall proactively. Injecting a
+            # daemon-side memory blob into the prompt was actively
+            # harmful: Claude echoed it back verbatim to the user
+            # ("2:30pm. · Q: what time is it · A: …"). Send the raw text
+            # — the brain decides what to recall. Per-turn corpus growth
+            # still happens via ``_store_turn_memory`` in the finally.
             reply = session.send(text) or ""
             # Brain returned — tell the ack worker to abort if it hasn't
             # spoken yet. If it *has* spoken, _speak_lock will serialize
@@ -2092,6 +2286,9 @@ class HopeDaemon:
             turn.ended_at = time.time()
             turn.duration_seconds = max(0.0, turn.ended_at - turn.started_at)
             self._record_voice_turn(turn)
+            # Persist a compact (User → Hope) summary so future turns can
+            # find it via vector search. Best-effort; never raises.
+            self._store_turn_memory(turn)
             # Drain any transcripts that arrived during this turn. Each
             # runs as its own full turn — the executor is single-slot so
             # they serialize cleanly after the current one returns.
@@ -2541,6 +2738,11 @@ class HopeDaemon:
         self._control_thread.start()
 
     def _control_loop(self) -> None:
+        """Accept-only loop. Each connection is handed off to a worker
+        thread so a long-running handler (e.g. ``one_shot_brain``, which
+        can spend minutes waiting for an ephemeral specialist's reply)
+        doesn't block the next ``hope status`` / ``wake`` / ``sleep``.
+        """
         while not self._stop_event.is_set():
             sock = self._control_sock
             if sock is None:
@@ -2551,27 +2753,44 @@ class HopeDaemon:
                 continue
             except OSError:
                 return
-            try:
-                with conn:
-                    conn.settimeout(_CONTROL_TIMEOUT_SEC)
-                    data = b""
-                    while True:
-                        try:
-                            chunk = conn.recv(4096)
-                        except socket.timeout:
-                            break
-                        if not chunk:
-                            break
-                        data += chunk
-                        if b"\n" in chunk:
-                            break
-                    response = self._handle_control(data)
+            threading.Thread(
+                target=self._serve_control_conn,
+                args=(conn,),
+                name="hope-daemon-control-conn",
+                daemon=True,
+            ).start()
+
+    def _serve_control_conn(self, conn: socket.socket) -> None:
+        """Read one JSON-line request, dispatch, write the response."""
+        try:
+            with conn:
+                # Read-side timeout only — the handler itself can run
+                # well past _CONTROL_TIMEOUT_SEC (e.g. one_shot_brain).
+                conn.settimeout(_CONTROL_TIMEOUT_SEC)
+                data = b""
+                while True:
                     try:
-                        conn.sendall((json.dumps(response) + "\n").encode())
-                    except OSError:
-                        pass
-            except Exception:
-                logger.exception("control-socket frame failed")
+                        chunk = conn.recv(4096)
+                    except socket.timeout:
+                        break
+                    if not chunk:
+                        break
+                    data += chunk
+                    if b"\n" in chunk:
+                        break
+                # Clear the recv timeout before the (potentially long)
+                # handler runs so sendall isn't tripped by a stale
+                # SO_RCVTIMEO. Keep a generous sendall timeout to bound
+                # a dead client.
+                conn.settimeout(None)
+                response = self._handle_control(data)
+                try:
+                    conn.settimeout(5.0)
+                    conn.sendall((json.dumps(response) + "\n").encode())
+                except OSError:
+                    pass
+        except Exception:
+            logger.exception("control-socket frame failed")
 
     def _handle_control(self, raw: bytes) -> Dict[str, Any]:
         text = raw.decode("utf-8", errors="replace").strip()
@@ -2822,6 +3041,44 @@ class HopeDaemon:
                 return {"ok": True, "cancelled_task_id": tid}
             except Exception as exc:
                 return {"ok": False, "error": f"cancel failed: {exc}"}
+        if cmd == "one_shot_brain":
+            # One-shot LLM call via an ephemeral specialist pane —
+            # interactive ``claude`` on the Max subscription, not
+            # ``claude -p`` (which moves onto metered SDK credits in
+            # June 2026). Node callers (skill_common.runClaude, the
+            # iterate fixer) shell into this via the control socket.
+            prompt = str(payload.get("prompt") or "").strip()
+            if not prompt:
+                return {"ok": False, "error": "one_shot_brain needs 'prompt'"}
+            role = str(payload.get("role") or "researcher").strip()
+            timeout = float(payload.get("timeout") or 240.0)
+            system_prompt = payload.get("system_prompt")
+            if system_prompt is not None and not isinstance(system_prompt, str):
+                return {"ok": False,
+                        "error": "system_prompt must be a string"}
+            orch = self._orchestrator
+            if orch is None:
+                return {"ok": False, "error": "orchestrator not started"}
+            try:
+                from hope.brain import one_shot_via_specialist
+            except Exception as exc:
+                return {"ok": False,
+                        "error": f"hope.brain import failed: {exc!r}"}
+            # Block this control-socket handler for up to *timeout*
+            # seconds. The socket loop runs each connection on its own
+            # thread so this doesn't tie up other commands. Callers
+            # should set their own client-side timeout slightly larger
+            # than this so they read the reply rather than racing it.
+            reply = one_shot_via_specialist(
+                orch,
+                prompt,
+                role=role,
+                system_prompt=system_prompt,
+                timeout_sec=timeout,
+            )
+            if reply is None:
+                return {"ok": False, "error": "one_shot_brain returned no reply"}
+            return {"ok": True, "reply": reply}
         if cmd == "spawn_specialist":
             # The brain calls this through ``bin/hope-spawn`` (which
             # shells into the control socket) instead of the native

@@ -467,22 +467,50 @@ def _call_claude_for_proposal(
     current: Tuple[str, ...],
     scores: Dict[str, Dict[str, float]],
 ) -> Optional[Tuple[str, ...]]:
-    """One-shot call to ``claude -p`` for a fresh ack tuple.
+    """Ask Hope's daemon for a fresh ack tuple via the one-shot brain.
 
-    Returns ``None`` on any error — the experiment then falls back to the
-    existing tuple (and will be rejected as "identical").
+    Dispatches through the daemon's ``one_shot_brain`` control command,
+    which spawns an ephemeral specialist (interactive ``claude`` on the
+    Max subscription). We don't shell out to ``claude -p`` here because
+    after 2026-06-15 that path bills against a separate Agent SDK credit
+    pool — and this experiment is meant to run unattended.
+
+    Returns ``None`` on any error; the experiment then falls back to the
+    existing tuple (and rejects as "identical").
     """
     prompt = _build_prompt(current, scores)
     try:
-        result = subprocess.run(
-            ["claude", "-p", prompt],
-            check=True, capture_output=True, text=True, timeout=120,
-        )
-    except (subprocess.CalledProcessError, FileNotFoundError,
-            subprocess.TimeoutExpired):
+        from hope.daemon.core import CONTROL_SOCKET, send_control
+    except Exception:
         return None
-
-    raw = result.stdout.strip()
+    try:
+        resp = send_control(
+            "one_shot_brain",
+            {
+                "prompt": prompt,
+                "role": "ack-evolver",
+                "timeout": 120.0,
+                "system_prompt": (
+                    "You are tuning ack phrases for Hope. Read the user "
+                    "message, respond ONLY with a JSON array of 6-8 short "
+                    "ack phrases. Emit the array via "
+                    "`hope-send to:hope <json>` and exit."
+                ),
+            },
+            socket_path=CONTROL_SOCKET,
+            timeout=180.0,
+        )
+    except FileNotFoundError:
+        # Daemon not running — sandbox / cold-boot. Caller will treat
+        # this as "no proposal" and the experiment short-circuits.
+        return None
+    except Exception:
+        return None
+    if not resp.get("ok"):
+        return None
+    raw = str(resp.get("reply") or "").strip()
+    if not raw:
+        return None
     # Extract the first JSON array in the reply.
     match = re.search(r"\[[\s\S]*?\]", raw)
     if not match:
