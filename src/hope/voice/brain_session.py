@@ -379,12 +379,17 @@ class BrainSession:
             response = ""
             poll_count = 0
             dead_pane_streak = 0
-            # Recovery: if after ~1 s the message is still showing in
+            # Recovery: if after ~200 ms the message is still showing in
             # Claude's input box (line starts with ``❯`` and contains
             # the message_needle), the atomic-CR submit didn't take —
             # press Enter once more via a dedicated send-keys call. One
             # retry is the cap; if a second submit doesn't budge it the
             # pane is in a state worth letting the normal timeout flag.
+            # 200 ms (was 1 s) is still comfortably past the pane-repaint
+            # window — Claude Code's input echo lands in <100 ms even on
+            # a busy machine — and shaves the perceived "stuck thinking"
+            # delay on every turn where the submit needs a retry.
+            INPUT_RETRY_AFTER_SEC = 0.2
             input_retry_fired = False
             # Match against a stable substring of the actual sent text
             # (which now starts with the timestamp prefix) so the
@@ -407,7 +412,7 @@ class BrainSession:
                 # submit didn't fire — force one more Enter.
                 if (
                     not input_retry_fired
-                    and poll_count * self._poll_interval_sec >= 1.0
+                    and poll_count * self._poll_interval_sec >= INPUT_RETRY_AFTER_SEC
                     and self._message_still_in_input_box(cleaned, message_prefix)
                 ):
                     logger.warning(
@@ -649,12 +654,28 @@ class BrainSession:
             # Strip the leading ⏺ that Claude Code prefixes onto prose.
             if line.startswith("⏺"):
                 line = line[1:].strip()
+            # After stripping the bullet, drop lines whose entire content
+            # is just punctuation/ellipsis — those are Claude Code's
+            # "still thinking / continuing" placeholder, not the agent's
+            # actual response. Without this, a `⏺ …` placeholder painted
+            # before the real reply finishes lands as the extracted
+            # response and the daemon speaks silence.
+            if line and all(ch in "…·•∙⋅⸱.⌬ \t" for ch in line):
+                continue
             kept.append(line)
 
         # Trim trailing paragraph break so split('\n\n') doesn't yield
         # an empty final chunk that fools the last-paragraph scan.
         while kept and kept[-1] == "":
             kept.pop()
+
+        # If nothing real survived the chrome filters, return empty so the
+        # poll loop keeps waiting for the agent's actual reply rather than
+        # accepting a placeholder. The empty return triggers another
+        # capture cycle in the caller (send() polls until non-empty OR
+        # timeout).
+        if not kept or all(not k.strip() for k in kept):
+            return ""
 
         return "\n".join(kept)
 

@@ -50,6 +50,68 @@ _DISTIL_LANG = "en"
 _DEFAULT_MODEL = "distil-whisper/distil-large-v3.5"
 _SAMPLE_RATE = 16_000
 
+# faster-whisper / distil-whisper hallucinates these tokens on silence
+# or low-energy room tone — they dominate the YouTube training corpus
+# (creators sign off with "Thank you for watching" / "Thanks!" etc).
+# Every entry MUST be lowercased + punctuation-stripped because
+# `_is_likely_hallucination` normalizes the input the same way before
+# matching. Add new phrases here as they show up in the daemon log.
+_HALLUCINATION_PHRASES: frozenset[str] = frozenset({
+    "thank you",
+    "thanks",
+    "thanks for watching",
+    "thank you for watching",
+    "thanks for watching the video",
+    "thank you so much",
+    "thank you very much",
+    "thanks for listening",
+    "thanks everyone",
+    "thanks for watching everyone",
+    "you",
+    "bye",
+    "bye bye",
+    "okay",
+    "ok",
+    "hmm",
+    "mm",
+    "uh",
+    "um",
+})
+
+# Fragment shapes whisper emits when chopping a partial utterance ("We're…",
+# "I…", "And…"). Almost never carry real intent and routinely tip the brain
+# into an 8-minute timeout because Claude has nothing to act on. Detect on
+# the RAW text (before punctuation strip) so the trailing ellipsis is part
+# of the signal — that's how we tell a fragment from a one-word command.
+import re as _re_filter  # noqa: E402 — keep near the other filter constants
+_FRAGMENT_RE = _re_filter.compile(r"^[A-Za-z']{1,8}\s*(?:\.{2,}|…)$")
+
+
+def _is_likely_hallucination(text: str, duration_s: float) -> bool:
+    """Return True when *text* is almost certainly a whisper hallucination.
+
+    Decision rules, in order:
+
+    1. Exact-phrase match against the known-hallucination set on
+       segments under 2.5 seconds — almost always a false positive
+       from silence/breath/keyboard noise.
+    2. Open-fragment shape ("We're…", "I…", "And...") under 2 seconds —
+       whisper chopping a partial utterance into a meaningless stub.
+       Matched on the raw text so the trailing ellipsis is part of
+       the signal; distinguishes "I..." (fragment) from "I" (real
+       single-word utterance, which we trust).
+
+    Longer segments are always allowed through; if a user really said
+    "thank you so much" in a normal-length utterance, we trust it.
+    """
+    raw = text.strip()
+    norm = raw.lower().rstrip(".!?…")
+    if duration_s < 2.5 and norm in _HALLUCINATION_PHRASES:
+        return True
+    if duration_s < 2.0 and _FRAGMENT_RE.match(raw):
+        return True
+    return False
+
 
 def _pcm16_to_wav_bytes(pcm: bytes, sample_rate: int = _SAMPLE_RATE) -> bytes:
     """Wrap a raw int16 mono PCM buffer in a WAV container."""
@@ -84,6 +146,7 @@ class WhisperCppSTT(SpeechBackend):
         vad_threshold: float = 0.5,
         min_silence_ms: int = 500,
         input_device: Optional[str] = None,
+        aec: str = "none",
     ) -> None:
         self._model_name = model_name
         self._device = device
@@ -91,6 +154,11 @@ class WhisperCppSTT(SpeechBackend):
         self._vad_threshold = vad_threshold
         self._min_silence_ms = min_silence_ms
         self._input_device = input_device
+        # AEC backend selector. "voice_processing" → AVAudioEngine + VPIO
+        # (macOS only). "none" / unknown → raw PortAudio MicCapture. See
+        # hope.capture.mic_aec for the macOS path; the factory falls
+        # back automatically when the deps aren't importable.
+        self._aec = aec
 
         self._model: Optional[WhisperModel] = None
         self._model_lock = threading.Lock()
@@ -196,13 +264,18 @@ class WhisperCppSTT(SpeechBackend):
                 return
             # Import capture lazily — it pulls in sounddevice/silero/torch.
             from hope.capture.mic import (
-                MicCapture,
                 VADConfig,
                 VADGatedSegmenter,
             )
+            from hope.capture.mic_aec import build_capture
 
             self._ensure_model()  # Fail fast if faster-whisper is missing.
-            self._capture = MicCapture(device=self._input_device)
+            # build_capture honours self._aec, falls back to raw on macOS-only
+            # path failures (missing PyObjC, non-Darwin host).
+            self._capture = build_capture(
+                aec=self._aec,
+                device=self._input_device,
+            )
             self._segmenter = VADGatedSegmenter(
                 capture=self._capture,
                 on_segment=self._handle_segment,
@@ -262,6 +335,19 @@ class WhisperCppSTT(SpeechBackend):
         )
         if not text:
             return  # VAD triggered on non-speech; nothing to publish.
+        # Whisper hallucination filter. faster-whisper / distil-whisper
+        # emit a handful of canned phrases ("Thank you", "Thanks for
+        # watching", lone "you") on silence or low-energy noise because
+        # those tokens dominate the model's YouTube training data. Each
+        # one that escapes becomes a phantom voice turn that wakes the
+        # brain and burns an ack. Filter them HERE — at the STT layer —
+        # so downstream code never sees them.
+        if _is_likely_hallucination(text, duration_s):
+            logger.info(
+                "whisper-cpp: dropping likely-hallucination text=%r dur=%.2fs",
+                text[:60], duration_s,
+            )
+            return
 
         payload = {
             "text": text,

@@ -398,22 +398,26 @@ class HopeDaemon:
 
         1. ``_speaking`` is True during playback + 2.5s tail — transcripts
            arriving in this window are dropped outright.
-        2. ``_echo_log`` records the text for 15s — transcripts that
-           token-overlap >50% with any recent spoken phrase are also
-           dropped, which catches the case where whisper lags behind TTS
-           and delivers Hope-hearing-herself after the guard clears.
+        2. ``_echo_log`` records the text and the entry is extended
+           ``_echo_window_sec`` past TTS *completion* (not start) — so
+           a 30-second-long reply still leaves 15-30 seconds of echo
+           coverage AFTER it finishes, plenty for whisper's lag.
         """
         if not text:
             return
         with self._speak_lock:
-            # Record what we're about to say BEFORE speaking so the echo
-            # rejection window opens immediately (whisper might transcribe
-            # it while TTS is still playing).
+            # Insert the echo entry BEFORE TTS starts so the rejection
+            # window opens immediately (whisper can transcribe it while
+            # TTS is still playing). Use a placeholder expiry that we
+            # extend after say_sync returns. The placeholder gives us
+            # safe coverage even if TTS hangs.
             with self._echo_lock:
-                self._echo_log.append((text.lower(), time.time() + self._echo_window_sec))
+                provisional_exp = time.time() + self._echo_window_sec
+                self._echo_log.append((text.lower(), provisional_exp))
                 # Trim expired entries.
                 now = time.time()
                 self._echo_log = [(t, exp) for t, exp in self._echo_log if exp > now]
+            speak_started_at = time.time()
 
             def _on_audio_start() -> None:
                 """Fired by the TTS backend when audio actually starts
@@ -445,6 +449,18 @@ class HopeDaemon:
                     self._bus.publish(EventType.SPEAKING_ENDED, {"text": text})
                 except Exception:
                     logger.debug("speaking_ended publish failed", exc_info=True)
+                # Extend the echo entry: window expires N seconds AFTER
+                # TTS finishes, not after it started. Crucial for long
+                # replies (a 20-second sentence + slow whisper lag will
+                # otherwise see the entry expire before whisper finishes
+                # transcribing Hope's own voice).
+                final_exp = time.time() + self._echo_window_sec
+                if final_exp > provisional_exp:
+                    with self._echo_lock:
+                        self._echo_log = [
+                            (t, final_exp if t == text.lower() and exp == provisional_exp else exp)
+                            for t, exp in self._echo_log
+                        ]
                 time.sleep(2.5)
                 self._speaking.clear()
 
@@ -1703,6 +1719,7 @@ class HopeDaemon:
                 vad_threshold=getattr(speech_cfg, "vad_threshold", 0.5),
                 min_silence_ms=getattr(speech_cfg, "min_silence_ms", 500),
                 input_device=getattr(speech_cfg, "input_device", None),
+                aec=getattr(speech_cfg, "aec", "none"),
             )
             backend.start()
             self._speech_backend = backend
@@ -2011,6 +2028,24 @@ class HopeDaemon:
             return ""
         import re as _re
 
+        # Status-glyph-only replies — Claude Code's spinner/idle rendering
+        # ('…', '·', '* ✳', "Standing by") sometimes lands in the extracted
+        # reply text when the agent had no real content to emit. Speaking
+        # any of these produces silence at best and gibberish at worst.
+        # Treat as "no real reply" → return empty → caller speaks fallback.
+        STATUS_GLYPHS = "…·•*∙⋅⸱⌬"
+        SPINNER_GLYPHS = "".join(chr(c) for c in range(0x2722, 0x2740))
+        cleaned = _re.sub(
+            r"\s+", "",
+            reply.translate(str.maketrans("", "", STATUS_GLYPHS + SPINNER_GLYPHS)),
+        )
+        cleaned = _re.sub(r"[\.,\!\?\-_—–]+", "", cleaned)
+        if not cleaned:
+            return ""
+        # "Standing by" / "Standing by." — Claude Code idle placeholder.
+        if reply.rstrip(" .!?").lower() == "standing by":
+            return ""
+
         # Step 1 — strip Claude Code's own activity-marker lines that
         # sometimes leak into the extracted reply. They sit on their own
         # line(s) BEFORE the agent's actual sentence, so we nuke the
@@ -2255,7 +2290,19 @@ class HopeDaemon:
             # the pane. Long TTS = long echo window = broken loop.
             spoken = self._truncate_for_speech(reply)
             turn.brain_reply_head = spoken
-            if spoken:
+            if not spoken:
+                # Reply existed but truncate stripped it to nothing —
+                # status-glyph-only ("…"), "Standing by", or pure
+                # punctuation. Hope must still close the turn out loud
+                # or the user thinks she froze.
+                fallback = "I didn't catch a real reply — try again."
+                _sys.stderr.write(
+                    f"[BRAIN ←] (status-only reply {reply!r}; speaking fallback)\n"
+                )
+                _sys.stderr.flush()
+                turn.tts_spoken = fallback
+                self._speak_blocking(fallback)
+            else:
                 _sys.stderr.write(f"[SPEAKING] {spoken!r}\n")
                 _sys.stderr.flush()
                 turn.tts_spoken = spoken
@@ -2633,6 +2680,22 @@ class HopeDaemon:
             merged = " ".join(p.strip() for p in merged_parts if p.strip())
             if not merged:
                 continue
+            # Run the same echo-strip the live speech-transcript path uses.
+            # Without this, transcripts that were queued while Hope was
+            # mid-TTS (e.g. whisper merged her wake-greeting with the user's
+            # next utterance) escape into the brain prompt and Hope ends up
+            # replying to herself. The strip helper finds Hope's voice in
+            # the merged text via the spoken-text log and returns just the
+            # user remainder.
+            stripped = self._strip_recent_echo(merged)
+            if stripped is not None:
+                import sys as _sys
+                _sys.stderr.write(
+                    f"[DRAIN-ECHO-STRIP] dropped Hope-prefix from drain, "
+                    f"kept {stripped!r}\n"
+                )
+                _sys.stderr.flush()
+                merged = stripped
             if len(merged_parts) > 1:
                 import sys as _sys
                 _sys.stderr.write(

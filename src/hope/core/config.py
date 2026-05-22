@@ -1265,6 +1265,17 @@ class SpeechConfig:
     # off — see VADConfig in hope.capture.mic for the full rationale.
     min_silence_ms: int = 900
     input_device: Optional[str] = None  # None → system default mic
+    # Acoustic echo cancellation backend.
+    #   "none"             → raw PortAudio capture (legacy MicCapture).
+    #   "voice_processing" → macOS AVAudioEngine + kAudioUnitSubType_
+    #                        VoiceProcessingIO. Subtracts system output
+    #                        from the mic at the sample level so Hope's
+    #                        own TTS never appears in the captured
+    #                        stream. Requires PyObjC + AVFoundation
+    #                        (Darwin only); falls back to "none" with a
+    #                        WARNING on other platforms or when the
+    #                        deps aren't importable.
+    aec: str = "none"
 
 
 @dataclass(slots=True)
