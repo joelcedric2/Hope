@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import platform
+import re
 import shutil
 import subprocess
 from typing import Callable, Optional
@@ -19,6 +20,42 @@ from typing import Callable, Optional
 logger = logging.getLogger(__name__)
 
 _SAY_BINARY = "/usr/bin/say"
+
+# ---------------------------------------------------------------------------
+# Text normalization for TTS
+# ---------------------------------------------------------------------------
+# macOS `say` reads symbols literally: "$7" → "dollar sign 7",
+# "50%" → "50 percent sign". Normalize common patterns before handing
+# text to either the `say` binary or the Kokoro neural backend.
+
+_RE_CURRENCY_CENTS = re.compile(r"\$(\d+)\.(\d{2})\b")
+_RE_CURRENCY_DOLLARS = re.compile(r"\$(\d+)\b")
+_RE_EUR_CENTS = re.compile(r"€(\d+)\.(\d{2})\b")
+_RE_EUR = re.compile(r"€(\d+)\b")
+_RE_GBP_PENCE = re.compile(r"£(\d+)\.(\d{2})\b")
+_RE_GBP = re.compile(r"£(\d+)\b")
+_RE_PERCENT = re.compile(r"(\d+(?:\.\d+)?)%")
+_RE_HASHTAG_NUMBER = re.compile(r"#(\d+)\b")
+
+
+def _normalize_for_tts(text: str) -> str:
+    """Convert symbols and abbreviations that `say` mispronounces.
+
+    Applied to every TTS call so neither the brain reply path nor the
+    ack/greeting paths miss it.
+    """
+    # Currency — order: cents variants first (more specific)
+    text = _RE_CURRENCY_CENTS.sub(r"\1 dollars and \2 cents", text)
+    text = _RE_CURRENCY_DOLLARS.sub(r"\1 dollars", text)
+    text = _RE_EUR_CENTS.sub(r"\1 euros and \2 cents", text)
+    text = _RE_EUR.sub(r"\1 euros", text)
+    text = _RE_GBP_PENCE.sub(r"\1 pounds and \2 pence", text)
+    text = _RE_GBP.sub(r"\1 pounds", text)
+    # Percent
+    text = _RE_PERCENT.sub(r"\1 percent", text)
+    # "#5" → "number 5"
+    text = _RE_HASHTAG_NUMBER.sub(r"number \1", text)
+    return text
 
 # Default macOS voice — Samantha is smoother than the stock voice used
 # when no ``-v`` is given. Users can override via the ``HOPE_VOICE``
@@ -50,6 +87,7 @@ def say(text: str) -> None:
         logger.debug("say() skipped — 'say' binary not on PATH: %r", text)
         return
 
+    text = _normalize_for_tts(text)
     try:
         subprocess.Popen(  # noqa: S603 — fixed binary path, text is a literal
             [binary, "-v", _DEFAULT_VOICE, "-r", _DEFAULT_RATE, text],
@@ -81,6 +119,8 @@ def say_sync(
     """
     if not text:
         return
+
+    text = _normalize_for_tts(text)
 
     system = platform.system()
     if system != "Darwin":

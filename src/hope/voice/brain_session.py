@@ -379,13 +379,16 @@ class BrainSession:
             response = ""
             poll_count = 0
             dead_pane_streak = 0
-            # Recovery: if after ~1 s the message is still showing in
-            # Claude's input box (line starts with ``❯`` and contains
-            # the message_needle), the atomic-CR submit didn't take —
-            # press Enter once more via a dedicated send-keys call. One
-            # retry is the cap; if a second submit doesn't budge it the
-            # pane is in a state worth letting the normal timeout flag.
-            input_retry_fired = False
+            # Recovery: if after a short window the message is still in
+            # Claude's input box (hasn't scrolled to scrollback + no
+            # spinner), the atomic-CR submit didn't take — press Enter
+            # again. We allow two retries at 0.5 s and 1.5 s; the first
+            # catches the most common case (brief UI race), the second is
+            # a belt-and-suspenders fallback if the first Enter also got
+            # swallowed by a repaint. Two retries max; if neither budges
+            # the pane we let the normal timeout surface the problem.
+            _INPUT_RETRY_TIMES = (0.5, 1.5)
+            _retry_idx = 0
             # Match against a stable substring of the actual sent text
             # (which now starts with the timestamp prefix) so the
             # response-extraction needle still anchors correctly.
@@ -401,31 +404,34 @@ class BrainSession:
                 cleaned = strip_ansi(raw)
                 poll_count += 1
 
-                # Stuck-input recovery. After ~1 s the message should
-                # have left the input box and be visible in scrollback.
-                # If it's still in the input box (``❯ [stamp] …``), the
-                # submit didn't fire — force one more Enter.
+                # Stuck-input recovery. Check at 0.5 s and 1.5 s whether
+                # the message is still in the input box; if so, re-send
+                # Enter. Advancing _retry_idx unconditionally ensures we
+                # only check each threshold once even when the message IS
+                # accepted (no spurious retries on healthy turns).
+                elapsed = poll_count * self._poll_interval_sec
                 if (
-                    not input_retry_fired
-                    and poll_count * self._poll_interval_sec >= 1.0
-                    and self._message_still_in_input_box(cleaned, message_prefix)
+                    _retry_idx < len(_INPUT_RETRY_TIMES)
+                    and elapsed >= _INPUT_RETRY_TIMES[_retry_idx]
                 ):
-                    logger.warning(
-                        "BrainSession.send: message still in input box after "
-                        "%.1fs — re-sending Enter to pane=%s",
-                        poll_count * self._poll_interval_sec, self._pane_id,
-                    )
-                    try:
-                        self._orchestrator._tmux(
-                            ["tmux", "send-keys", "-t", target, "Enter"],
-                            check=False,
+                    if self._message_still_in_input_box(cleaned, message_prefix):
+                        logger.warning(
+                            "BrainSession.send: message still in input box "
+                            "after %.1fs — re-sending Enter (retry %d) "
+                            "to pane=%s",
+                            elapsed, _retry_idx + 1, self._pane_id,
                         )
-                    except Exception:
-                        logger.debug(
-                            "stuck-input recovery: tmux send-keys raised",
-                            exc_info=True,
-                        )
-                    input_retry_fired = True
+                        try:
+                            self._orchestrator._tmux(
+                                ["tmux", "send-keys", "-t", target, "Enter"],
+                                check=False,
+                            )
+                        except Exception:
+                            logger.debug(
+                                "stuck-input recovery: tmux send-keys raised",
+                                exc_info=True,
+                            )
+                    _retry_idx += 1
 
                 # Heartbeat so logs show the loop is alive while Claude thinks.
                 if poll_count % heartbeat_every == 0:

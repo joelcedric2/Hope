@@ -464,8 +464,8 @@ def test_send_retries_enter_when_message_stuck_in_input_box():
     )
     happy_pane = _pane_after_reply("open instagram", "Opening it now.")
     # Many polls of stuck shape, then a successful reply. With
-    # poll_interval_sec=0.01 and the 1.0s recovery threshold, the retry
-    # fires after ~100 polls. We seed plenty more stuck polls than that.
+    # poll_interval_sec=0.01 retries fire at 0.5s (~50 polls) and 1.5s
+    # (~150 polls). We seed plenty more stuck polls than that.
     outputs = [stuck_pane] * 150 + [happy_pane]
     orch = FakeOrchestrator(pane_outputs=outputs)
     session = BrainSession(
@@ -476,10 +476,11 @@ def test_send_retries_enter_when_message_stuck_in_input_box():
     )
     reply = session.send("open instagram")
     assert reply == "Opening it now."
-    # One extra "Enter" call was fired by the recovery — exactly one.
+    # Recovery fires at 0.5 s AND 1.5 s so we expect 1 or 2 Enter calls
+    # depending on whether the pane is still stuck at the 1.5 s mark.
     enter_calls = [c for c in orch.tmux_calls if c[-1] == "Enter"]
-    assert len(enter_calls) == 1, (
-        f"expected exactly one stuck-input retry, got {len(enter_calls)}: "
+    assert 1 <= len(enter_calls) <= 2, (
+        f"expected 1-2 stuck-input retries, got {len(enter_calls)}: "
         f"{orch.tmux_calls!r}"
     )
 

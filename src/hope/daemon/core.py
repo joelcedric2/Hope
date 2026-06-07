@@ -317,15 +317,17 @@ class HopeDaemon:
         # _speak_blocking() from inside its own critical section without
         # self-deadlocking.
         self._speak_lock = threading.Lock()
-        # Ring buffer of what Hope recently spoke (text, expires_at_sec).
-        # When a transcript lands within the 15s window, we check for
-        # token-overlap > 50% against each entry and drop it if so.
-        # This catches the classic case where whisper finalizes +
-        # transcribes Hope's own voice 3-5s AFTER TTS stops and
-        # ``_speaking`` has already cleared.
+        # Short fuzzy-window echo log. Entry added AFTER TTS ends (in the
+        # _speak_blocking finally block) so the window is measured from
+        # actual playback completion, not from TTS start. 1.2 s covers
+        # Whisper's post-VAD delivery latency right after the mic reopens.
         self._echo_log: list[tuple[str, float]] = []
+        # Long-window exact-match log (90 s). Added at TTS start so it
+        # covers Whisper batch-delivery of echo audio 20-30 s later.
+        # Punctuation-normalised before comparison so minor transcription
+        # differences don't defeat the match.
+        self._echo_log_long: list[tuple[str, float]] = []
         self._echo_lock = threading.Lock()
-        self._echo_window_sec = 15.0
         # Brain-busy flag: set while a ``session.send()`` is in flight.
         # Prevents queueing a backlog of transcripts behind a Claude turn
         # that's still processing (which was causing 60s timeouts).
@@ -336,7 +338,14 @@ class HopeDaemon:
         # (keeps the window open for natural follow-ups). Outside the
         # window, transcripts without a "Hope ..." prefix are dropped.
         self._last_brain_turn_at: float = 0.0
-        self._conversation_window_sec: float = 30.0
+        # 60 s, not 30 s: the first wake after a daemon restart pays a
+        # cold-load tax (gemma3:4b ~7 s + Kokoro ONNX session ~15-20 s)
+        # before the ack ever reaches the speaker. With a 30 s window
+        # the user would repeat themselves before the ack finished, and
+        # the follow-up command would fall outside the window and get
+        # dropped as [NO-WAKE-PREFIX]. 60 s absorbs that cold-load AND
+        # leaves room for a slow brain reply on legitimate first turns.
+        self._conversation_window_sec: float = 60.0
         # Has a brain turn actually completed since the most recent wake?
         # The followup-ack-skip heuristic uses this so the FIRST turn
         # after wake always gets an ack — without this, the wake handler
@@ -365,7 +374,11 @@ class HopeDaemon:
         self._debounce_buffer: list[str] = []
         self._debounce_timer: Optional[threading.Timer] = None
         self._debounce_main_id: Optional[str] = None
-        self._DEBOUNCE_SEC = 0.5
+        # 0.8 s: gives VAD-split sentences a better chance to arrive and
+        # merge before the brain call fires. Ack is decoupled (fires at
+        # first-segment-in-window) so latency to "I heard you" is ~0.2 s
+        # regardless of this window.
+        self._DEBOUNCE_SEC = 0.8
         # Voice-turn trace store + opt-in learning loop. Built lazily in
         # ``start()`` so tests can construct the daemon without writing to
         # ``~/.hope``.
@@ -410,10 +423,10 @@ class HopeDaemon:
             # rejection window opens immediately (whisper might transcribe
             # it while TTS is still playing).
             with self._echo_lock:
-                self._echo_log.append((text.lower(), time.time() + self._echo_window_sec))
-                # Trim expired entries.
                 now = time.time()
-                self._echo_log = [(t, exp) for t, exp in self._echo_log if exp > now]
+                # Long log at TTS start — covers 20-30 s Whisper batch delay.
+                self._echo_log_long.append((text.lower(), now + 90.0))
+                self._echo_log_long = [(t, exp) for t, exp in self._echo_log_long if exp > now]
 
             def _on_audio_start() -> None:
                 """Fired by the TTS backend when audio actually starts
@@ -445,8 +458,45 @@ class HopeDaemon:
                     self._bus.publish(EventType.SPEAKING_ENDED, {"text": text})
                 except Exception:
                     logger.debug("speaking_ended publish failed", exc_info=True)
+                # 2.5 s tail: _speaking blocks transcripts during this window.
+                # Most Whisper echo chunks arrive before this sleep ends.
                 time.sleep(2.5)
+                # Dynamic short fuzzy-window: added HERE (after actual TTS
+                # end + tail) so its duration is measured from real
+                # playback completion, not from a preset at TTS start.
+                # 1.2 s covers Whisper's post-VAD latency (~1 s) after the
+                # mic reopens. Works for any reply length automatically.
+                with self._echo_lock:
+                    dyn_exp = time.time() + 1.2
+                    text_lower = text.lower()
+                    self._echo_log.append((text_lower, dyn_exp))
+                    self._echo_log = [(t, exp) for t, exp in self._echo_log if exp > time.time() - 2.0]
                 self._speaking.clear()
+
+    def _speak_ack_async(self, text: str) -> None:
+        """Pick and speak a quick ack on the calling thread.
+
+        Used by both the brain-busy queue path and the debounce-first-
+        segment path so the user always hears "I heard you" within a
+        beat of their last word, regardless of brain state.
+
+        Respects ``_speak_lock`` so it serializes with any in-flight TTS
+        (it won't interrupt a speaking reply, but it will fire as soon as
+        the reply finishes).
+        """
+        import random as _random
+        import sys as _sys
+        try:
+            from hope.learning.acks_bank import pick_ack
+            phrase = pick_ack(text, recent=self._recent_acks[-3:])
+        except Exception:
+            phrase = _random.choice(self._ack_phrases())
+        self._recent_acks.append(phrase)
+        if len(self._recent_acks) > 8:
+            self._recent_acks = self._recent_acks[-8:]
+        _sys.stderr.write(f"[FAST-ACK] {phrase!r}\n")
+        _sys.stderr.flush()
+        self._speak_blocking(phrase)
 
     @staticmethod
     def _tokenize_for_echo(text: str) -> list[str]:
@@ -528,6 +578,44 @@ class HopeDaemon:
             overlap = sum(1 for t in incoming if t in spoken_tokens)
             if overlap / len(incoming) >= threshold:
                 return True
+        return False
+
+    # Leading filler words Whisper routinely drops from TTS transcriptions.
+    _ECHO_FILLER = frozenset({"hmm", "right", "okay", "ok", "alright", "sure", "oh", "ah", "uh"})
+
+    def _strip_echo_filler(self, text: str) -> str:
+        """Normalise text for echo comparison.
+
+        Strips punctuation (Whisper adds/drops commas/periods vs the original
+        TTS text) and leading filler words, then lowercases.  Both the stored
+        phrase and the incoming transcript are normalised before comparing, so
+        "yes sir, just a moment." matches "yes, sir. just a moment.".
+        """
+        import re as _re
+        normalised = _re.sub(r"[^\w\s]", "", text.lower())
+        words = normalised.split()
+        while words and words[0] in self._ECHO_FILLER:
+            words = words[1:]
+        return " ".join(words)
+
+    def _is_exact_echo(self, text: str) -> bool:
+        """True if *text* matches something Hope spoke within 90 s.
+
+        Covers Whisper's batch-delivery of acks 20-30 s after TTS — well
+        beyond the 8 s fuzzy window in ``_is_hope_own_echo``.
+
+        Normalises both sides by stripping leading filler words before
+        comparing, so "Hmm, let me check that" stored in the log still
+        matches "let me check that" transcribed by Whisper.
+        """
+        text_norm = self._strip_echo_filler(text)
+        now = time.time()
+        with self._echo_lock:
+            for t, exp in self._echo_log_long:
+                if exp <= now:
+                    continue
+                if t == text_norm or self._strip_echo_filler(t) == text_norm:
+                    return True
         return False
 
     # ── properties ───────────────────────────────────────────────────
@@ -630,6 +718,18 @@ class HopeDaemon:
         # warm at first wake gives the user instant feedback for
         # the first ack-after-cold-boot (canned) and keeps gemma
         # warm thereafter via keep_alive=300.
+
+        # Kokoro pre-warm IS done at boot — it's a ~500 MB resident
+        # cost (model + ONNX session + phonemizer), but it removes the
+        # 15-20 s first-synth tax from the user's first ack. The work
+        # runs in a daemon thread so it never blocks ``start()`` or the
+        # wake handler; if the user wakes Hope before warmup finishes,
+        # they only pay the remaining cold-load delta.
+        threading.Thread(
+            target=self._prewarm_kokoro,
+            name="hope-kokoro-prewarm",
+            daemon=True,
+        ).start()
 
         self._started_at = time.time()
         # Billing-isolation guard: if ANTHROPIC_API_KEY is set in this
@@ -791,6 +891,48 @@ class HopeDaemon:
             )
         except Exception:
             logger.debug("gemma pre-warm failed", exc_info=True)
+
+    def _prewarm_kokoro(self) -> None:
+        """Load Kokoro ONNX session + warm phonemizer in the background.
+
+        First synth after daemon boot is ~15-20 s on M2 because the ONNX
+        session and phonemizer caches initialise lazily on the first
+        ``Kokoro.create()`` call. That tax used to land on the user's
+        very first ack ("I'm listening") — they'd wait 20+ s in silence,
+        repeat themselves, and the follow-up would fall outside the
+        conversation window. Warming here amortises it: synth happens
+        in a thread while the user is still finding the wake word.
+
+        Safe to fire-and-forget: best-effort, swallows every error,
+        and produces no audio (samples are discarded).
+        """
+        try:
+            from hope.audio.kokoro_tts import (
+                _DEFAULT_LANG,
+                _DEFAULT_SPEED,
+                _DEFAULT_VOICE,
+                _get_kokoro,
+            )
+        except Exception:
+            return
+        try:
+            t0 = time.time()
+            k = _get_kokoro()
+            if k is None:
+                return  # Kokoro unavailable; fallback path handles it.
+            # Tiny synth to warm the ONNX session + phonemizer caches.
+            # Single word is enough — the JIT cost is in setup, not length.
+            k.create(
+                "ok",
+                voice=_DEFAULT_VOICE,
+                speed=_DEFAULT_SPEED,
+                lang=_DEFAULT_LANG,
+            )
+            logger.info(
+                "kokoro pre-warm complete in %.2fs", time.time() - t0,
+            )
+        except Exception:
+            logger.warning("kokoro pre-warm failed", exc_info=True)
 
     def _try_start_scheduler(self) -> None:
         """Start the TaskScheduler if ``[scheduler] enabled`` is set.
@@ -1747,32 +1889,42 @@ class HopeDaemon:
                 _sys.stderr.flush()
                 return
 
+        # Wake-prefix check up-front: if the user explicitly addresses Hope
+        # ("Hope, ...", "Hey Hope ..."), it's definitely NOT an echo of
+        # Hope's own TTS — honour it regardless of echo-log state.
+        _, _has_wake_prefix = _strip_wake_prefix(text)
+
         # Echo guard: if Hope is currently speaking, this transcript is
         # almost certainly her own voice bouncing back through the mic —
-        # UNLESS whisper merged her tail with a real user follow-up. In
-        # that case strip the Hope-prefix sentences and process the user
-        # remainder as a fresh transcript.
+        # UNLESS the user explicitly addressed Hope (wake prefix present)
+        # or whisper merged her tail with a real user follow-up.
         if self._speaking.is_set():
-            remainder = self._strip_recent_echo(text)
-            if remainder is None:
-                logger.info(
-                    "speech bridge: ignored (Hope is speaking) text=%r",
-                    text[:60],
-                )
-                _sys.stderr.write(f"[ECHO-DROP speaking] {text!r}\n")
+            if _has_wake_prefix:
+                # User interrupted with explicit address — fall through.
+                _sys.stderr.write(f"[ECHO-PASS wake-prefix] {text!r}\n")
                 _sys.stderr.flush()
-                return
-            _sys.stderr.write(
-                f"[ECHO-STRIP speaking] dropped Hope-prefix, kept "
-                f"{remainder!r}\n"
-            )
-            _sys.stderr.flush()
-            text = remainder
+            else:
+                remainder = self._strip_recent_echo(text)
+                if remainder is None:
+                    logger.info(
+                        "speech bridge: ignored (Hope is speaking) text=%r",
+                        text[:60],
+                    )
+                    _sys.stderr.write(f"[ECHO-DROP speaking] {text!r}\n")
+                    _sys.stderr.flush()
+                    return
+                _sys.stderr.write(
+                    f"[ECHO-STRIP speaking] dropped Hope-prefix, kept "
+                    f"{remainder!r}\n"
+                )
+                _sys.stderr.flush()
+                text = remainder
         # Second layer: token-overlap check against recently spoken phrases.
         # Whisper often delivers Hope's own voice 3-5s after TTS ends, by
-        # which time ``_speaking`` has cleared — this catches those. Same
-        # strip-and-keep semantics for trailing user content.
-        elif self._is_hope_own_echo(text):
+        # which time ``_speaking`` has cleared — this catches those.
+        # Skip entirely when the user explicitly addressed Hope (wake prefix
+        # present) — that's unambiguous user intent, not an echo.
+        elif not _has_wake_prefix and self._is_hope_own_echo(text):
             remainder = self._strip_recent_echo(text)
             if remainder is None:
                 logger.info(
@@ -1787,6 +1939,14 @@ class HopeDaemon:
             )
             _sys.stderr.flush()
             text = remainder
+        # Long-window exact echo check (90 s, punctuation-normalised).
+        # Whisper can deliver Hope's TTS 15-30 s after it was spoken, well
+        # past the 8 s fuzzy window above. Applied in BOTH the free-brain
+        # and queued paths so no echo slips through either way.
+        elif not _has_wake_prefix and self._is_exact_echo(text):
+            _sys.stderr.write(f"[ECHO-DROP long] {text!r}\n")
+            _sys.stderr.flush()
+            return
         # Third layer — mid-brain speech triage. Classify the incoming
         # transcript into cancel / backchannel / new_turn:
         #   - cancel   → barge in, kill the in-flight brain turn
@@ -1819,11 +1979,20 @@ class HopeDaemon:
                 except Exception:
                     pass
                 return
-            # new_turn — queue it. The drain step merges all queued
-            # segments into a single follow-up turn so VAD chopping
-            # mid-brain doesn't multiply turns. Cap raised to 5 (was 2)
-            # because the cap now bounds *length of one merged thought*
-            # rather than *number of separate turns waiting*.
+            # new_turn — but first check the 90 s echo log.
+            # Whisper batch-processes audio and delivers Hope's ack text
+            # 20-30 s after it was spoken — long past the 8 s fuzzy window.
+            # Normalised exact-match (strips leading filler like "Hmm,") so
+            # "let me check that" still matches "Hmm, let me check that".
+            if not _has_wake_prefix and self._is_exact_echo(text):
+                _sys.stderr.write(f"[ECHO-DROP queued-exact] {text!r}\n")
+                _sys.stderr.flush()
+                return
+            # Queue it. The drain step merges all queued segments into a
+            # single follow-up turn so VAD chopping mid-brain doesn't
+            # multiply turns. Cap raised to 5 (was 2) because the cap now
+            # bounds *length of one merged thought* rather than *number of
+            # separate turns waiting*.
             with self._pending_lock:
                 if len(self._pending_transcripts) >= 5:
                     logger.info("speech bridge: queue full, dropping: %r", text[:60])
@@ -1833,6 +2002,16 @@ class HopeDaemon:
                 self._pending_transcripts.append(text)
                 _sys.stderr.write(f"[QUEUED] {text!r}\n")
                 _sys.stderr.flush()
+            # Ack immediately so the user gets "I heard you" within a
+            # beat even while the brain is finishing a previous turn.
+            # Without this the user waits the full previous-turn duration
+            # (potentially 5+ s) before hearing any response.
+            threading.Thread(
+                target=self._speak_ack_async,
+                args=(text,),
+                name="hope-queued-ack",
+                daemon=True,
+            ).start()
             return
 
         orch = self._orchestrator
@@ -1915,12 +2094,17 @@ class HopeDaemon:
         keeps growing and the timer resets — the user gets *one* brain
         turn for what they spoke, even if the VAD chopped it into two
         or three segments.
+
+        Ack fires HERE on the FIRST segment of each debounce window so
+        the user hears "I heard you" within ~0.2 s of their last word,
+        not 0.8 s (debounce) + 0.2 s (old ack delay) later.
         """
         import sys as _sys
 
         with self._debounce_lock:
             if self._debounce_timer is not None:
                 self._debounce_timer.cancel()
+            first_in_window = len(self._debounce_buffer) == 0
             self._debounce_buffer.append(text)
             self._debounce_main_id = main_id
             buffered = list(self._debounce_buffer)
@@ -1929,6 +2113,32 @@ class HopeDaemon:
             )
             self._debounce_timer.daemon = True
             self._debounce_timer.start()
+
+        if first_in_window:
+            # Decide whether to ack: skip for short follow-ups inside the
+            # conversation window (same heuristic as the old process-
+            # transcript path) to avoid chatty acks mid-dialogue.
+            skip_ack = False
+            try:
+                from hope.learning.acks_bank import categorize as _cat
+                if (
+                    _cat(text) == "followup"
+                    and self._had_brain_turn_since_wake
+                    and self._last_brain_turn_at > 0
+                    and (time.monotonic() - self._last_brain_turn_at)
+                    <= self._conversation_window_sec
+                ):
+                    skip_ack = True
+            except Exception:
+                pass
+            if not skip_ack:
+                threading.Thread(
+                    target=self._speak_ack_async,
+                    args=(text,),
+                    name="hope-enqueue-ack",
+                    daemon=True,
+                ).start()
+
         if len(buffered) > 1:
             _sys.stderr.write(
                 f"[DEBOUNCE-MERGE] {len(buffered)} segments queued: {buffered!r}\n"
@@ -2100,14 +2310,12 @@ class HopeDaemon:
         return head[:max_chars].strip()
 
     def _process_transcript(self, text: str, main_id: str) -> None:
-        """Worker-thread body: ack IN PARALLEL with brain processing.
+        """Worker-thread body: send transcript to brain and speak reply.
 
-        Launches the ack on a sibling thread and IMMEDIATELY calls
-        ``session.send()``. By the time the ack finishes speaking, Claude
-        is already producing tokens, so perceived latency is
-        ``max(ack_duration, brain_duration)`` rather than their sum.
+        Ack has already been fired upstream (in ``_enqueue_debounced`` or
+        the brain-busy queued path) so this method goes straight to
+        ``session.send()`` and then speaks the reply.
         """
-        import random as _random
         import sys as _sys
         self._brain_busy.set()
         # Publish INFERENCE_START so the dashboard orb can flip to
@@ -2157,86 +2365,13 @@ class HopeDaemon:
             )
             _sys.stderr.write(f"[→ BRAIN] {text!r}\n")
             _sys.stderr.flush()
-            # Fire-and-forget ack — parallel with brain.send(). _speak_lock
-            # ensures it can't overlap with the reply's TTS later.
-            # --- Ack policy (three-tier) ------------------------------
-            #  1. SKIP ack entirely on short follow-ups inside the
-            #     conversation window. Mid-dialogue an ack feels like
-            #     the assistant interrupting herself.
-            #  2. Otherwise delay the ack by ``_ACK_DELAY_SEC``; if the
-            #     brain replies first, cancel it — no ack for fast turns.
-            #  3. When the ack does fire, try to generate one with the
-            #     small local model (contextual, in Hope's voice). Fall
-            #     back to the categorical pool on any failure.
-            # Tighter than the original 0.6 s — short directives (<3s
-            # of speech) need an audible "I heard you" within a beat
-            # of the user's voice ending or it feels like Hope's not
-            # listening. 0.2 s is roughly the floor where the ack
-            # doesn't step on top of the user's last word and is
-            # short enough to feel responsive.
-            _ACK_DELAY_SEC = 0.2
-            ack_cancel = threading.Event()
-            skip_ack = False
-            try:
-                from hope.learning.acks_bank import categorize as _cat
-                if _cat(text) == "followup" \
-                   and self._had_brain_turn_since_wake \
-                   and self._last_brain_turn_at > 0 \
-                   and (time.monotonic() - self._last_brain_turn_at) \
-                   <= self._conversation_window_sec:
-                    skip_ack = True
-            except Exception:
-                logger.debug("ack categorize failed", exc_info=True)
-
-            ack_thread = None
-            if not skip_ack:
-                def _ack_worker():
-                    # Wait before speaking — if brain is fast OR streaming
-                    # fires, this window expires with cancel set and we
-                    # say nothing.
-                    if ack_cancel.wait(timeout=_ACK_DELAY_SEC):
-                        return
-                    # Canned phrases only. The gemma3:4b path was tipping
-                    # the critical-path budget by 1–3 s on cold inference
-                    # and adding nothing the user could distinguish from a
-                    # rotating 4–7 word bank. Personalised acks now live
-                    # in the offline learning loop, not the hot loop.
-                    try:
-                        from hope.learning.acks_bank import pick_ack
-                        phrase = pick_ack(text, recent=self._recent_acks[-3:])
-                    except Exception:
-                        phrase = _random.choice(self._ack_phrases())
-                    if ack_cancel.is_set():
-                        return
-                    self._recent_acks.append(phrase)
-                    if len(self._recent_acks) > 8:
-                        self._recent_acks = self._recent_acks[-8:]
-                    turn.ack_spoken = phrase
-                    _sys.stderr.write(f"[ACK] {phrase!r}\n")
-                    _sys.stderr.flush()
-                    self._speak_blocking(phrase)
-                ack_thread = threading.Thread(
-                    target=_ack_worker, name="hope-ack", daemon=True,
-                )
-                ack_thread.start()
-
-            # The brain has its own ``mcp__hope-rag__memory_*`` tools and
-            # its CLAUDE.md tells it to recall proactively. Injecting a
-            # daemon-side memory blob into the prompt was actively
-            # harmful: Claude echoed it back verbatim to the user
-            # ("2:30pm. · Q: what time is it · A: …"). Send the raw text
-            # — the brain decides what to recall. Per-turn corpus growth
-            # still happens via ``_store_turn_memory`` in the finally.
+            # Ack is now fired BEFORE this worker runs: either in
+            # _enqueue_debounced (first segment of new debounce window,
+            # ~0.2 s after transcript arrives) or in the brain-busy
+            # queued path in _on_speech_transcript. _speak_lock ensures
+            # the reply TTS serializes cleanly after the ack.
             reply = session.send(text) or ""
-            # Brain returned — tell the ack worker to abort if it hasn't
-            # spoken yet. If it *has* spoken, _speak_lock will serialize
-            # the reply TTS cleanly after.
-            ack_cancel.set()
             turn.brain_reply_full = reply
-            # Make sure the ack finished before we try to speak the reply,
-            # otherwise _speak_lock serializes and we get an awkward gap.
-            if ack_thread is not None:
-                ack_thread.join(timeout=10.0)
             if not reply:
                 # Hope must NEVER go silent on the user. If the brain
                 # returned nothing — timeout, parse failure, dead pane —
